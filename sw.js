@@ -1,55 +1,58 @@
-const CACHE_NAME = 'my-ledger-v4';
-const ASSETS = [
+/**
+ * 越南江山不動產 — 離線與桌面應用快取服務 (sw.js)
+ * 採「網路優先、離線備援」策略：
+ * 有網路時永遠載入您最新更新的建案資料；無網路時仍可正常開啟使用。
+ */
+
+const CACHE_NAME = 'giang-son-v6';
+const APP_SHELL = [
   './',
   './index.html',
   './manifest.webmanifest',
   './css/styles.css',
-  './js/defaults.js',
-  './js/db.js',
-  './js/analytics.js',
-  './js/backup.js',
-  './js/charts.js',
-  './js/views.js',
+  './js/data.js',
+  './js/map-layers.js',
+  './js/i18n.js',
   './js/app.js',
-  './icons/icon-180.png',
-  './icons/icon-192.png',
-  './icons/icon-512.png',
-  './icons/icon.svg',
-  './icons/icon-maskable.svg'
+  './assets/icons/icon-192.png',
+  './assets/icons/icon-512.png',
+  './assets/icons/apple-touch-icon.png',
+  './assets/icons/logo.jpg'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(ASSETS)).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(APP_SHELL)).catch(() => {})
   );
+  self.skipWaiting();
 });
 
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key)))
-    ).then(() => self.clients.claim())
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
   );
+  self.clients.claim();
 });
 
 self.addEventListener('fetch', (event) => {
   const req = event.request;
-  const url = new URL(req.url);
+  if (req.method !== 'GET') return;
 
-  // Never intercept API persistence calls or non-GET requests
-  if (req.method !== 'GET' || url.pathname.startsWith('/api/')) return;
+  const url = new URL(req.url);
+  // 僅快取同源網站檔案（不攔截第三方地圖與即時匯率）
   if (url.origin !== self.location.origin) return;
 
-  // Network-first so updates take effect immediately, falling back to cache offline
   event.respondWith(
     fetch(req)
-      .then((response) => {
-        if (response && response.ok) {
-          const clone = response.clone();
-          caches.open(CACHE_NAME).then((cache) => cache.put(req, clone));
+      .then((res) => {
+        if (res && res.status === 200) {
+          const copy = res.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
         }
-        return response;
+        return res;
       })
-      .catch(() => caches.match(req).then((cached) => cached || caches.match('./index.html')))
+      .catch(() => caches.match(req))
   );
 });
