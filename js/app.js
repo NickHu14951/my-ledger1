@@ -1,1572 +1,1227 @@
-/**
- * 越南江山不動產 — 核心互動應用程式 (app.js)
- */
-(function () {
+(function (global) {
   'use strict';
 
-  const DATA = window.GS_DATA;
-  const I18N = window.GS_I18N;
-  const LAYERS_DATA = window.GS_MAP_LAYERS || null;
-  const CURRENCIES = [
-    { code: 'VND', flag: '🇻🇳', decimals: 0 },
-    { code: 'TWD', flag: '🇹🇼', decimals: 0 },
-    { code: 'CNY', flag: '🇨🇳', decimals: 0 },
-    { code: 'USD', flag: '🇺🇸', decimals: 0 },
-    { code: 'HKD', flag: '🇭🇰', decimals: 0 }
-  ];
+  const LedgerApp = (global.LedgerApp = global.LedgerApp || {});
 
-  // 應用程式狀態
-  const state = {
-    lang: localStorage.getItem('gs_lang') || 'tw',
-    activeTab: 'map',
-    search: '',
-    cityId: 'all',
-    status: 'all',
-    district: 'all',
-    userLoc: null,
-    mapTheme: localStorage.getItem('gs_map_theme') || 'dark',
-    mobileListOpen: false,
-    selectedProjectId: null,
-    selectedZoneId: null,
-
-    // 圖層開關狀態（預設全部開啟，讓客戶一眼看懂分郡、地標、捷運、高鐵與環線）
-    layerVis: {
-      zones: true,
-      investmentZones: true,
-      airports: true,
-      metro1: true,
-      metro2: true,
-      metro4: true,
-      'airport-rail': true,
-      'cangio-hsr': true,
-      ring2: true,
-      ring3: true,
-      ring4: true
-    },
-
-    // 匯率狀態（以 1 USD 為基準）
-    rates: Object.assign({}, DATA.fallbackRatesPerUsd),
-    rateSource: 'fallback', // 'live' | 'fallback' | 'custom'
-    baseUsdAmount: 3000000000 / DATA.fallbackRatesPerUsd.VND, // 預設顯示 30 億越盾
-
-    // 燈箱狀態
-    lightboxImages: [],
-    lightboxIndex: 0,
-
-    // PWA 安裝事件
-    deferredPrompt: null
+  const VIEW_TITLES = {
+    dashboard: '總覽',
+    ledger: '帳目明細',
+    reports: '統計報表',
+    budgets: '每月預算',
+    settings: '帳戶與設定'
   };
 
-  // Leaflet 物件
-  let map = null;
-  let tileLayer = null;
-  let markersLayer = null;
-  let officeMarker = null;
-  const projectMarkers = new Map();
-  const overlayGroups = {};
-
-  // DOM 輔助
-  const $ = (sel) => document.querySelector(sel);
-  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
-
-  function t(path, vars) {
-    const dict = I18N[state.lang] || I18N.tw;
-    const val = path.split('.').reduce((acc, k) => (acc && acc[k] !== undefined ? acc[k] : undefined), dict);
-    if (typeof val !== 'string') return val;
-    if (!vars) return val;
-    return val.replace(/\{(\w+)\}/g, (_, k) => (vars[k] !== undefined ? vars[k] : ''));
-  }
-
-  function Ltext(obj) {
-    if (!obj) return '';
-    if (typeof obj === 'string') return obj;
-    return obj[state.lang] || obj.tw || obj.en || '';
-  }
-
-  let toastTimer = null;
-  function showToast(msg) {
-    const el = $('#toast');
-    el.textContent = msg;
-    el.hidden = false;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      el.hidden = true;
-    }, 2800);
-  }
-
-  function copyText(text, successMsg) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => fallbackCopy(text, successMsg));
-    } else {
-      fallbackCopy(text, successMsg);
+  let appState = null;
+  const uiState = {
+    view: 'dashboard',
+    monthKey: LedgerApp.utils.todayISO().slice(0, 7),
+    reportCurrency: 'VND',
+    budgetCurrency: 'VND',
+    filters: {
+      currency: 'ALL',
+      accountId: 'ALL',
+      type: 'ALL',
+      categoryId: 'ALL',
+      search: ''
     }
-  }
+  };
 
-  function fallbackCopy(text, successMsg) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    try {
-      document.execCommand('copy');
-      showToast(successMsg);
-    } catch (_) {}
-    document.body.removeChild(ta);
-  }
+  // Active modal working draft
+  let txDraft = null;
 
-  // Grab 一鍵叫車深層連結（優先開啟 Grab App，未安裝自動導向官網下載）
-  function buildGrabUrl(lat, lng, title) {
-    const deepLink = `grab://open?screenType=BOOKING&dropOffLatitude=${lat}&dropOffLongitude=${lng}&dropOffTitle=${encodeURIComponent(title)}`;
-    return `https://grab.onelink.me/2695613898?af_force_deeplink=true&af_web_dp=${encodeURIComponent('https://www.grab.com/vn/download/')}&af_dp=${encodeURIComponent(deepLink)}`;
-  }
-
-  // 兩點直線距離（公里）
-  function haversineKm(lat1, lng1, lat2, lng2) {
-    const R = 6371;
-    const dLat = ((lat2 - lat1) * Math.PI) / 180;
-    const dLng = ((lng2 - lng1) * Math.PI) / 180;
-    const a =
-      Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-      Math.cos((lat1 * Math.PI) / 180) * Math.cos((lat2 * Math.PI) / 180) *
-      Math.sin(dLng / 2) * Math.sin(dLng / 2);
-    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  }
-
-  function formatVndShort(vnd) {
-    const b = vnd / 1e8; // 億
-    if (state.lang === 'en') {
-      const bn = vnd / 1e9;
-      return `${bn.toFixed(2)}B VND`;
-    }
-    const unit = state.lang === 'cn' ? '亿' : '億';
-    return `${Number(b.toFixed(2))} ${unit} VND`;
-  }
-
-  // =========================================================================
-  // 1. 初始化與語系套用
-  // =========================================================================
-  function init() {
-    loadSavedRates();
-    bindNavigation();
-    bindLanguageSwitcher();
-    bindMapControls();
-    bindModalAndLightbox();
-    bindRateEvents();
-    bindRoiEvents();
-    bindContactEvents();
-    initPwaInstall();
-
-    applyLanguage();
-    try {
-      initMap();
-    } catch (e) {
-      console.warn('Map init skipped:', e);
-    }
-    fetchLiveRates(false);
-
-    // 淡出啟動畫面
+  function showToast(message, variant) {
+    const container = document.getElementById('toast-container');
+    if (!container) return;
+    const el = document.createElement('div');
+    el.className = `toast ${variant || ''}`;
+    el.textContent = message;
+    container.appendChild(el);
     setTimeout(() => {
-      $('#splash').classList.add('done');
-    }, 350);
+      el.style.opacity = '0';
+      el.style.transform = 'translateY(-6px)';
+      el.style.transition = 'all 0.2s ease';
+      setTimeout(() => el.remove(), 220);
+    }, 3400);
   }
 
-  function applyLanguage() {
-    document.documentElement.lang = state.lang === 'en' ? 'en' : state.lang === 'cn' ? 'zh-Hans' : 'zh-Hant';
-    document.title = t('appTitle');
+  function applyTheme(theme) {
+    const isDark = theme === 'dark';
+    document.documentElement.setAttribute('data-theme', isDark ? 'dark' : 'light');
+    const icon = isDark ? '☀️' : '🌙';
+    const label = isDark ? '淺色模式' : '深色模式';
+    const sIcon = document.getElementById('sidebar-theme-icon');
+    const sLabel = document.getElementById('sidebar-theme-label');
+    const mIcon = document.getElementById('mobile-theme-icon');
+    if (sIcon) sIcon.textContent = icon;
+    if (sLabel) sLabel.textContent = label;
+    if (mIcon) mIcon.textContent = icon;
+  }
 
-    $('#brand-name').textContent = Ltext(DATA.brand.name);
-    $('#brand-tagline').textContent = Ltext(DATA.brand.tagline);
+  function renderApp() {
+    if (!appState) return;
+    const u = LedgerApp.utils;
 
-    // 語系按鈕狀態
-    $$('.lang-btn').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.lang === state.lang);
+    // Header & nav active states
+    const titleEl = document.getElementById('page-title');
+    if (titleEl) titleEl.textContent = VIEW_TITLES[uiState.view] || '總覽';
+
+    const monthLabel = document.getElementById('current-month-label');
+    if (monthLabel) monthLabel.textContent = u.formatMonthLabel(uiState.monthKey);
+
+    const monthSwitcher = document.getElementById('global-month-switcher');
+    if (monthSwitcher) {
+      monthSwitcher.classList.toggle('hidden', uiState.view === 'settings');
+    }
+
+    document.querySelectorAll('[data-view]').forEach((btn) => {
+      btn.classList.toggle('active', btn.getAttribute('data-view') === uiState.view);
     });
 
-    // 所有靜態 data-i18n 元素
-    $$('[data-i18n]').forEach((el) => {
-      const val = t(el.dataset.i18n);
-      if (typeof val === 'string') el.textContent = val;
-    });
+    updateStorageBadge();
 
-    $('#search-input').placeholder = t('map.searchPlaceholder');
-    updateMapThemeButton();
-    updateMobileToggleButton();
+    const main = document.getElementById('main-content');
+    if (!main) return;
 
-    renderCityChips();
-    renderStatusChips();
-    renderDistrictChips();
-    renderProjectsAndMarkers();
-    renderLayersPanel();
-    renderMapOverlays();
-    renderRateSection();
-    renderRoiProjectPresets();
-    calculateRoi();
-    renderGuideSection();
-    renderContactDynamic();
-
-    if (state.selectedProjectId && !$('#project-modal').hidden) {
-      openProjectModal(state.selectedProjectId);
+    if (uiState.view === 'dashboard') {
+      main.innerHTML = LedgerApp.views.renderDashboard(appState, uiState);
+    } else if (uiState.view === 'ledger') {
+      main.innerHTML = LedgerApp.views.renderLedger(appState, uiState);
+    } else if (uiState.view === 'reports') {
+      main.innerHTML = LedgerApp.views.renderReports(appState, uiState);
+    } else if (uiState.view === 'budgets') {
+      main.innerHTML = LedgerApp.views.renderBudgets(appState, uiState);
+    } else if (uiState.view === 'settings') {
+      main.innerHTML = LedgerApp.views.renderSettings(appState, uiState);
     }
   }
 
-  function bindLanguageSwitcher() {
-    $$('.lang-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.lang = btn.dataset.lang;
-        localStorage.setItem('gs_lang', state.lang);
-        applyLanguage();
-      });
-    });
-  }
+  function updateStorageBadge(info) {
+    const badge = document.getElementById('storage-badge');
+    const sidebarSyncBtn = document.getElementById('sidebar-sync-btn');
+    const topbarSyncBtn = document.getElementById('topbar-sync-btn');
+    const st = info || (LedgerApp.db.getStorageInfo ? LedgerApp.db.getStorageInfo() : { mode: LedgerApp.db.getStorageMode() });
 
-  // =========================================================================
-  // 2. 分頁導覽切換
-  // =========================================================================
-  function bindNavigation() {
-    const switchTab = (tabName) => {
-      state.activeTab = tabName;
-      $$('.view').forEach((v) => {
-        const isTarget = v.id === `view-${tabName}`;
-        v.hidden = !isTarget;
-        v.classList.toggle('active', isTarget);
-      });
-      $$('.nav-pill, .tab-item').forEach((btn) => {
-        btn.classList.toggle('active', btn.dataset.tab === tabName);
-      });
-      if (tabName === 'map' && map) {
-        setTimeout(() => map.invalidateSize(), 60);
-      }
-      if (tabName === 'roi') {
-        calculateRoi();
-      }
-    };
+    const showSyncBtn = st.mode === 'cloud-kv' && !st.authRequired;
+    if (sidebarSyncBtn) sidebarSyncBtn.classList.toggle('hidden', !showSyncBtn);
+    if (topbarSyncBtn) topbarSyncBtn.classList.toggle('hidden', !showSyncBtn);
 
-    $$('.nav-pill, .tab-item').forEach((btn) => {
-      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
-    });
+    if (!badge) return;
+    badge.style.color = '';
 
-    $('#brand-home').addEventListener('click', () => switchTab('map'));
-
-    window._gsSwitchTab = switchTab;
-  }
-
-  // =========================================================================
-  // 3. 互動公寓地圖（Leaflet + CARTO Dark/Light）
-  // =========================================================================
-  function initMap() {
-    if (typeof L === 'undefined') {
-      const mapEl = $('#map');
-      if (mapEl) {
-        mapEl.innerHTML = '<div style="height:100%;display:grid;place-items:center;padding:24px;text-align:center;color:#b4bdd6;"><div><div style="font-size:2rem;margin-bottom:8px;">🗺️</div><div>地圖圖磚載入中，請確認網路連線或透過正式網址開啟。</div></div></div>';
-      }
+    if (st.kvNotBound) {
+      badge.textContent = '⚠️ 尚未綁定 Cloudflare KV';
+      badge.style.color = 'var(--warning)';
       return;
     }
-    const isMobile = window.innerWidth <= 920;
-    map = L.map('map', {
-      center: isMobile ? [10.75, 106.80] : [10.755, 106.805],
-      zoom: isMobile ? 9.5 : 10,
-      zoomSnap: 0.5,
-      zoomControl: true
-    });
-    map.zoomControl.setPosition('bottomleft');
-
-    applyMapTiles();
-    markersLayer = L.layerGroup().addTo(map);
-    renderMapOverlays();
-    renderOfficeMarker();
-    renderProjectsAndMarkers();
-
-    // 縮放時自動控制重點重劃區文字標籤顯示（zoom >= 11.5 顯示完整標籤避免遠景擁擠）
-    map.on('zoomend', () => updateInvestmentZoneLabels());
-    updateInvestmentZoneLabels();
-  }
-
-  function updateInvestmentZoneLabels() {
-    if (!map) return;
-    const showLabels = map.getZoom() >= 12.5;
-    $$('.iz-label-wrap').forEach((el) => {
-      el.style.display = showLabels ? '' : 'none';
-    });
-  }
-
-  // =========================================================================
-  // 3B. 胡志明分郡邊界、隆城機場、捷運規劃、二三四環線圖層
-  // =========================================================================
-  function getProjectCountForZone(zone) {
-    return DATA.projects.filter((p) => {
-      if (p.zoneId && p.zoneId === zone.id) return true;
-      const pDist = Ltext(p.district).replace(/\s+/g, '');
-      const zName = Ltext(zone.name).replace(/\s+/g, '');
-      return pDist && zName && (pDist === zName || pDist.includes(zName) || zName.includes(pDist));
-    }).length;
-  }
-
-  function clearOverlayGroup(key) {
-    if (overlayGroups[key] && map) {
-      map.removeLayer(overlayGroups[key]);
+    if (st.authRequired) {
+      badge.textContent = '🔒 雲端同步待解鎖';
+      badge.style.color = 'var(--warning)';
+      return;
     }
-    delete overlayGroups[key];
-  }
-
-  function renderMapOverlays() {
-    if (!map || !LAYERS_DATA) return;
-
-    // 1. 行政區分郡色塊與標籤（含平陽、同奈）
-    clearOverlayGroup('zones');
-    if (state.layerVis.zones) {
-      const grp = L.layerGroup();
-      LAYERS_DATA.zones.forEach((zone) => {
-        const count = getProjectCountForZone(zone);
-        const isSelected = state.selectedZoneId === zone.id;
-        const fillOpacity = zone.isProvince ? (isSelected ? 0.22 : 0.1) : (isSelected ? 0.36 : 0.2);
-        const weight = isSelected ? 2.8 : (zone.isProvince ? 1.6 : 1.5);
-
-        const poly = L.polygon(zone.polygons, {
-          color: zone.color,
-          weight: weight,
-          opacity: zone.isProvince ? 0.72 : 0.88,
-          fillColor: zone.color,
-          fillOpacity: fillOpacity,
-          dashArray: zone.isProvince ? '6 4' : null
-        }).addTo(grp);
-
-        const onZoneClick = () => {
-          const zLabel = Ltext(zone.name);
-          if (state.selectedZoneId === zone.id) {
-            state.selectedZoneId = null;
-            state.district = 'all';
-          } else {
-            state.selectedZoneId = zone.id;
-            state.cityId = 'hcmc';
-            state.district = zLabel;
-            if (poly.getBounds) {
-              map.fitBounds(poly.getBounds(), { padding: [45, 45], maxZoom: 13 });
-            }
-            showToast(t('map.zoneFilterOn', { name: zLabel }));
-          }
-          renderCityChips();
-          renderDistrictChips();
-          renderProjectsAndMarkers();
-          renderMapOverlays();
-        };
-
-        poly.on('click', onZoneClick);
-
-        // 郡別文字與建案數量標章
-        const badgeHtml = count > 0 ? `<span class="zone-label-count" style="--zc:${zone.color}">${count}</span>` : '';
-        const lblIcon = L.divIcon({
-          className: 'zone-label-wrap',
-          html: `<div class="zone-label ${zone.isProvince ? 'is-province' : ''}"><span class="zone-label-name">${Ltext(zone.name)}</span>${badgeHtml}</div>`,
-          iconSize: [0, 0]
-        });
-        const lblMarker = L.marker(zone.label, { icon: lblIcon, interactive: true }).addTo(grp);
-        lblMarker.on('click', onZoneClick);
-      });
-      grp.addTo(map);
-      overlayGroups.zones = grp;
+    if (st.pendingSync) {
+      badge.textContent = '☁️ 離線暫存（待同步）';
+      badge.style.color = 'var(--warning)';
+      return;
+    }
+    if (st.lastSaveError && st.mode === 'disk-file') {
+      badge.textContent = '⚠️ 硬碟存檔連線中斷';
+      badge.style.color = 'var(--danger)';
+      return;
     }
 
-    // 1B. 九大重點重劃區與核心腹地分布圖（富美興、VGP、高科技園區、VCP、VGR、Global City、守添IFC、守添TOD、草田）
-    clearOverlayGroup('investmentZones');
-    if (state.layerVis.investmentZones && LAYERS_DATA.investmentZones) {
-      const grp = L.layerGroup();
-      LAYERS_DATA.investmentZones.forEach((iz) => {
-        const poly = L.polygon(iz.polygons, {
-          color: iz.color,
-          weight: 2.4,
-          opacity: 0.95,
-          fillColor: iz.color,
-          fillOpacity: 0.34
-        }).addTo(grp);
+    const timeStr = st.lastSavedAt
+      ? new Date(st.lastSavedAt).toLocaleTimeString('zh-TW', { hour12: false })
+      : '';
 
-        const popupHtml = `
-          <div class="popup-card">
-            <h4>💎 ${Ltext(iz.name)}</h4>
-            <p style="color:var(--gold-300);font-weight:700;margin-bottom:5px;">${Ltext(iz.district)} ・ ${Ltext(iz.area)}</p>
-            <p>${Ltext(iz.desc)}</p>
-          </div>
-        `;
-        poly.bindPopup(popupHtml);
-        poly.bindTooltip(`💎 ${Ltext(iz.name)}`, { sticky: true });
-
-        const shortMapName = Ltext(iz.shortName || iz.name);
-        const lblIcon = L.divIcon({
-          className: 'iz-label-wrap',
-          html: `<div class="iz-label" style="--izc:${iz.color}"><i></i><span>${shortMapName}</span></div>`,
-          iconSize: [0, 0]
-        });
-        L.marker(iz.label, { icon: lblIcon, zIndexOffset: 420 })
-          .bindPopup(popupHtml)
-          .addTo(grp);
-      });
-      grp.addTo(map);
-      overlayGroups.investmentZones = grp;
-      setTimeout(() => updateInvestmentZoneLabels(), 0);
+    if (st.mode === 'cloud-kv') {
+      badge.textContent = timeStr ? `☁️ 雲端已同步 (${timeStr})` : '☁️ Cloudflare 雲端同步中';
+      badge.style.color = 'var(--income)';
+    } else if (st.mode === 'disk-file') {
+      badge.textContent = timeStr ? `💾 已存檔至硬碟 (${timeStr})` : '💾 硬碟自動存檔已啟用';
+      badge.style.color = 'var(--income)';
+    } else if (st.mode === 'file-local') {
+      badge.textContent = '⚠️ 檔案模式（建議改用雲端或 bat）';
+      badge.style.color = 'var(--warning)';
+    } else {
+      badge.textContent = st.mode === 'indexeddb'
+        ? 'IndexedDB 雙重離線儲存中'
+        : 'LocalStorage 本機儲存';
     }
+  }
 
-    // 2. 胡志明二環線、三環線、四環線（依 OSM 真實多段道路繪製）
-    (LAYERS_DATA.ringRoads || []).forEach((ring) => {
-      clearOverlayGroup(ring.id);
-      if (!state.layerVis[ring.id]) return;
-      const grp = L.layerGroup();
-
-      const segs = ring.segments || (ring.path ? [ring.path] : []);
-      const line = L.polyline(segs, {
-        color: ring.color,
-        weight: ring.id === 'ring4' ? 3 : 3.5,
-        opacity: 0.9,
-        dashArray: ring.dashed ? '9 6' : null
-      }).addTo(grp);
-
-      line.bindPopup(`
-        <div class="popup-card">
-          <h4>🛣️ ${Ltext(ring.name)}</h4>
-          <p>${Ltext(ring.desc)}</p>
+  function openCloudUnlockModal(errorMessage) {
+    const u = LedgerApp.utils;
+    openModal(`
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">🔒 雲端同步解鎖</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
         </div>
-      `);
-
-      const shortTag = ring.id === 'ring2' ? '二環線' : ring.id === 'ring3' ? '三環線' : '四環線';
-      const shortTagEn = ring.id === 'ring2' ? 'Ring 2' : ring.id === 'ring3' ? 'Ring 3' : 'Ring 4';
-      const tagText = state.lang === 'en' ? shortTagEn : (state.lang === 'cn' ? shortTag.replace('環', '环').replace('線', '线') : shortTag);
-      (ring.badges || []).forEach((pt) => {
-        const badgeIcon = L.divIcon({
-          className: 'route-badge-wrap',
-          html: `<span class="route-badge" style="--rc:${ring.color}">${tagText}</span>`,
-          iconSize: [0, 0]
-        });
-        L.marker(pt, { icon: badgeIcon, interactive: false }).addTo(grp);
-      });
-
-      grp.addTo(map);
-      overlayGroups[ring.id] = grp;
-    });
-
-    // 3. 捷運 1/2 號線、守添－隆城機場捷運、檳城－芹蒢高鐵（依 OSM 真實軌道繪製）
-    (LAYERS_DATA.metroLines || []).forEach((lineObj) => {
-      clearOverlayGroup(lineObj.id);
-      if (!state.layerVis[lineObj.id]) return;
-      const grp = L.layerGroup();
-
-      const segs = lineObj.segments && lineObj.segments.length
-        ? lineObj.segments
-        : [lineObj.stations.map((s) => [s.lat, s.lng])];
-
-      const poly = L.polyline(segs, {
-        color: lineObj.color,
-        weight: lineObj.id === 'cangio-hsr' ? 4.5 : 4,
-        opacity: 0.95,
-        dashArray: lineObj.dashed ? '8 6' : null
-      }).addTo(grp);
-
-      const lineIcon = lineObj.id === 'cangio-hsr' ? '🚅' : '🚇';
-      poly.bindPopup(`
-        <div class="popup-card">
-          <h4>${lineIcon} ${Ltext(lineObj.name)}</h4>
-          <p>${Ltext(lineObj.status)}</p>
-        </div>
-      `);
-
-      // 每個真實站點圓點（點擊可看站名與所屬路線）
-      (lineObj.stations || []).forEach((st) => {
-        L.circleMarker([st.lat, st.lng], {
-          radius: 4.5,
-          color: '#0c1222',
-          weight: 1.5,
-          fillColor: lineObj.color,
-          fillOpacity: 1
-        }).bindPopup(`
-          <div class="popup-card">
-            <h4>${lineIcon} ${st.name}</h4>
-            <p>${Ltext(lineObj.name)}<br>${Ltext(lineObj.status)}</p>
+        <form id="cloud-unlock-form" class="modal-body">
+          <div style="font-size:13.5px; color:var(--text-muted); line-height:1.6;">
+            請輸入您在 Cloudflare 設定的專屬同步密碼（<code>LEDGER_PASSCODE</code>），驗證後即自動同步手機與電腦的記帳資料。
           </div>
-        `).addTo(grp);
-      });
-
-      // 路線簡稱標章
-      const badgePt = lineObj.badgeAt || (lineObj.stations && lineObj.stations[Math.floor(lineObj.stations.length / 2)] ? [lineObj.stations[Math.floor(lineObj.stations.length / 2)].lat, lineObj.stations[Math.floor(lineObj.stations.length / 2)].lng] : null);
-      if (badgePt) {
-        const shortLbl = lineObj.id === 'metro1'
-          ? (state.lang === 'en' ? 'Metro 1' : (state.lang === 'cn' ? '捷运1号线' : '捷運1號線'))
-          : lineObj.id === 'metro2'
-            ? (state.lang === 'en' ? 'Metro 2' : (state.lang === 'cn' ? '捷运2号线' : '捷運2號線'))
-            : lineObj.id === 'metro4'
-              ? (state.lang === 'en' ? 'Metro 4' : (state.lang === 'cn' ? '捷运4号线' : '捷運4號線'))
-              : lineObj.id === 'cangio-hsr'
-                ? (state.lang === 'en' ? 'Can Gio HSR' : (state.lang === 'cn' ? '槟城-芹蒢高铁' : '檳城-芹蒢高鐵'))
-                : (state.lang === 'en' ? 'Airport Rail' : (state.lang === 'cn' ? '守添-隆城机场捷运' : '守添-隆城機場捷運'));
-        const badgeIcon = L.divIcon({
-          className: 'route-badge-wrap',
-          html: `<span class="route-badge" style="--rc:${lineObj.color}">${shortLbl}</span>`,
-          iconSize: [0, 0]
-        });
-        L.marker([badgePt[0] + 0.008, badgePt[1]], { icon: badgeIcon, interactive: false }).addTo(grp);
-      }
-
-      grp.addTo(map);
-      overlayGroups[lineObj.id] = grp;
-    });
-
-    // 4. 檳城市場、隆城國際機場、新山一機場地標
-    clearOverlayGroup('airports');
-    if (state.layerVis.airports) {
-      const grp = L.layerGroup();
-      const lmList = LAYERS_DATA.landmarks || LAYERS_DATA.airports || [];
-      lmList.forEach((ap) => {
-        const cls = ap.kind === 'landmark' ? 'landmark' : (ap.primary ? 'primary' : 'secondary');
-        const ico = ap.icon || '✈️';
-        const icon = L.divIcon({
-          className: 'airport-pin-wrap',
-          html: `<div class="airport-pin ${cls}">${ico} ${Ltext(ap.name)}</div>`,
-          iconSize: [0, 0]
-        });
-        L.marker([ap.lat, ap.lng], { icon, zIndexOffset: ap.kind === 'landmark' ? 520 : 500 })
-          .bindPopup(`
-            <div class="popup-card">
-              <h4>${ico} ${Ltext(ap.name)}</h4>
-              <p>${Ltext(ap.desc)}</p>
-            </div>
-          `)
-          .addTo(grp);
-      });
-      grp.addTo(map);
-      overlayGroups.airports = grp;
-    }
-
-    // 確保建案地標與辦公室地標永遠在最上層
-    if (markersLayer) markersLayer.eachLayer((l) => { if (l.setZIndexOffset) l.setZIndexOffset(600); });
-    if (officeMarker && officeMarker.setZIndexOffset) officeMarker.setZIndexOffset(650);
-  }
-
-  function renderLayersPanel() {
-    const panel = $('#layers-panel');
-    if (!panel || !LAYERS_DATA) return;
-
-    const metroRows = (LAYERS_DATA.metroLines || []).map((m) => `
-      <label class="layer-toggle-row">
-        <input type="checkbox" data-layer-key="${m.id}" ${state.layerVis[m.id] ? 'checked' : ''}>
-        <span class="legend-swatch ${m.dashed ? 'dashed' : ''}" style="--lc:${m.color}"></span>
-        <span>${Ltext(m.name)}</span>
-      </label>
-    `).join('');
-
-    const ringRows = (LAYERS_DATA.ringRoads || []).map((r) => `
-      <label class="layer-toggle-row">
-        <input type="checkbox" data-layer-key="${r.id}" ${state.layerVis[r.id] ? 'checked' : ''}>
-        <span class="legend-swatch ${r.dashed ? 'dashed' : ''}" style="--lc:${r.color}"></span>
-        <span>${Ltext(r.name)}</span>
-      </label>
-    `).join('');
-
-    const izQuickChips = (LAYERS_DATA.investmentZones || []).map((iz) =>
-      `<button type="button" class="iz-quick-chip" data-fly-iz="${iz.id}" style="--izc:${iz.color}">${Ltext(iz.name).split('（')[0]}</button>`
-    ).join('');
-
-    panel.innerHTML = `
-      <div class="layers-panel-head">
-        <strong>🗺️ ${t('map.layersTitle')}</strong>
-        <button type="button" id="layers-close-btn" class="layers-close" aria-label="關閉">✕</button>
+          ${errorMessage ? `<div class="alert-banner exceeded" style="padding:10px 12px; font-size:13px;">❌ ${u.escapeHtml(errorMessage)}</div>` : ''}
+          <div class="form-field">
+            <label class="form-label" for="cloud-pass-input">專屬同步密碼</label>
+            <input type="password" id="cloud-pass-input" class="text-input" placeholder="輸入您的同步密碼..." autocomplete="current-password" required>
+          </div>
+          <label style="display:flex; align-items:center; gap:8px; font-size:13px; color:var(--text-muted); cursor:pointer;">
+            <input type="checkbox" id="cloud-remember-checkbox" checked>
+            <span>在此裝置記住密碼（下次打開免重輸）</span>
+          </label>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">稍後再說</button>
+          <button type="button" class="btn btn-primary" data-action="submit-cloud-unlock">解鎖並同步</button>
+        </div>
       </div>
-      <label class="layer-toggle-row">
-        <input type="checkbox" data-layer-key="zones" ${state.layerVis.zones ? 'checked' : ''}>
-        <span class="legend-box"></span>
-        <span>${t('map.layerZones')}</span>
-      </label>
-      <label class="layer-toggle-row">
-        <input type="checkbox" data-layer-key="investmentZones" ${state.layerVis.investmentZones ? 'checked' : ''}>
-        <span>💎</span>
-        <span>${t('map.layerInvestZones')}</span>
-      </label>
-      <label class="layer-toggle-row">
-        <input type="checkbox" data-layer-key="airports" ${state.layerVis.airports ? 'checked' : ''}>
-        <span>✈️</span>
-        <span>${t('map.layerAirports')}</span>
-      </label>
-      <div class="layer-group-title">${t('map.layerInvestQuick')}</div>
-      <div class="iz-quick-grid">${izQuickChips}</div>
-      <div class="layer-group-title">${t('map.layerMetroGroup')}</div>
-      ${metroRows}
-      <div class="layer-group-title">${t('map.layerRingGroup')}</div>
-      ${ringRows}
-      <div class="layer-zoom-row">
-        <button type="button" id="btn-zoom-core" class="layer-zoom-btn">🏙️ ${t('map.viewCityZoom')}</button>
-        <button type="button" id="btn-zoom-region" class="layer-zoom-btn">✈️ ${t('map.viewRegionZoom')}</button>
+    `);
+    setTimeout(() => {
+      const inp = document.getElementById('cloud-pass-input');
+      if (inp) inp.focus();
+    }, 30);
+  }
+
+  async function handleCloudUnlockSubmit() {
+    const inp = document.getElementById('cloud-pass-input');
+    const rem = document.getElementById('cloud-remember-checkbox');
+    if (!inp) return;
+    const pass = inp.value.trim();
+    if (!pass) {
+      openCloudUnlockModal('請輸入同步密碼');
+      return;
+    }
+
+    const res = await LedgerApp.db.unlockWithPasscode(pass, rem ? rem.checked : true);
+    if (res.ok) {
+      appState = res.data;
+      applyTheme((appState.settings && appState.settings.theme) || 'light');
+      closeModal();
+      renderApp();
+      showToast('☁️ 雲端同步解鎖成功，已載入最新帳本！', 'success');
+    } else {
+      openCloudUnlockModal('密碼不正確，請再試一次。');
+    }
+  }
+
+  async function handleSyncNow(silent) {
+    const res = await LedgerApp.db.syncNow();
+    if (res.info && res.info.authRequired) {
+      if (!silent) openCloudUnlockModal();
+      return;
+    }
+    if (res.ok && res.data) {
+      appState = res.data;
+      renderApp();
+      if (!silent) showToast('☁️ 已與雲端完成同步！', 'success');
+    } else if (!silent) {
+      showToast('目前無法連線至雲端，請確認網路狀態。', 'warning');
+    }
+  }
+
+  function openModal(html) {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    root.innerHTML = html;
+    root.classList.remove('hidden');
+    root.setAttribute('aria-hidden', 'false');
+    document.body.style.overflow = 'hidden';
+  }
+
+  function closeModal() {
+    const root = document.getElementById('modal-root');
+    if (!root) return;
+    root.classList.add('hidden');
+    root.setAttribute('aria-hidden', 'true');
+    root.innerHTML = '';
+    txDraft = null;
+    document.body.style.overflow = '';
+  }
+
+  function getActiveAccounts() {
+    return (appState.accounts || []).filter((a) => !a.archived);
+  }
+
+  function getAccountById(id) {
+    return (appState.accounts || []).find((a) => a.id === id) || getActiveAccounts()[0];
+  }
+
+  function openTxModal(options) {
+    const opts = options || {};
+    const u = LedgerApp.utils;
+    const editingTx = opts.tx || null;
+    const activeAccounts = getActiveAccounts();
+
+    if (editingTx) {
+      txDraft = {
+        id: editingTx.id,
+        isEdit: true,
+        type: editingTx.type,
+        accountId: editingTx.accountId,
+        toAccountId: editingTx.toAccountId || null,
+        categoryId: editingTx.categoryId || null,
+        amountRaw: String(editingTx.amount),
+        date: editingTx.date,
+        note: editingTx.note || '',
+        createdAt: editingTx.createdAt
+      };
+    } else {
+      const defaultAccId = opts.accountId || (appState.settings && appState.settings.lastAccountId) || (activeAccounts[0] && activeAccounts[0].id);
+      const validAcc = activeAccounts.find((a) => a.id === defaultAccId) || activeAccounts[0];
+      const lastCat = (appState.settings && appState.settings.lastCategoryByType && appState.settings.lastCategoryByType.expense) || 'cat-exp-food';
+      txDraft = {
+        id: null,
+        isEdit: false,
+        type: 'expense',
+        accountId: validAcc ? validAcc.id : '',
+        toAccountId: null,
+        categoryId: lastCat,
+        amountRaw: '',
+        date: u.todayISO(),
+        note: '',
+        createdAt: null
+      };
+    }
+
+    renderTxModal();
+    setTimeout(() => {
+      const inp = document.getElementById('tx-amount-input');
+      if (inp) inp.focus();
+    }, 30);
+  }
+
+  function ensureValidTransferTarget() {
+    if (!txDraft || txDraft.type !== 'transfer') return;
+    const fromAcc = getAccountById(txDraft.accountId);
+    if (!fromAcc) return;
+    const peers = getActiveAccounts().filter((a) => a.currency === fromAcc.currency && a.id !== fromAcc.id);
+    if (!peers.some((p) => p.id === txDraft.toAccountId)) {
+      txDraft.toAccountId = peers[0] ? peers[0].id : null;
+    }
+  }
+
+  function renderTxModal() {
+    if (!txDraft) return;
+    const u = LedgerApp.utils;
+    const activeAccounts = getActiveAccounts();
+    const selectedAcc = getAccountById(txDraft.accountId);
+    const cur = selectedAcc ? selectedAcc.currency : 'VND';
+    ensureValidTransferTarget();
+
+    const vndAccounts = activeAccounts.filter((a) => a.currency === 'VND');
+    const twdAccounts = activeAccounts.filter((a) => a.currency === 'TWD');
+    const sameCurrencyTargets = activeAccounts.filter((a) => a.currency === cur && a.id !== txDraft.accountId);
+
+    const cats = appState.categories.filter((c) => c.type === txDraft.type);
+    if (txDraft.type !== 'transfer' && !cats.some((c) => c.id === txDraft.categoryId)) {
+      txDraft.categoryId = cats[0] ? cats[0].id : null;
+    }
+
+    const evalVal = u.evaluateAmountExpression(txDraft.amountRaw);
+    const previewHtml = txDraft.amountRaw && Number.isFinite(evalVal) && evalVal > 0
+      ? `= ${u.formatCurrency(u.roundCurrencyAmount(evalVal, cur), cur)}`
+      : (cur === 'VND' ? '支援快捷輸入如 55k、1.5m 或算式 45000+15000' : '支援算式輸入如 120+85');
+
+    const quickChips = cur === 'VND'
+      ? `
+        <button type="button" class="quick-chip" data-tx-quick="mul1000">+000 (千)</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:10000">+10k</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:50000">+50k</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:100000">+100k</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:500000">+500k</button>
+        <button type="button" class="quick-chip" data-tx-quick="clear">清除</button>
+      `
+      : `
+        <button type="button" class="quick-chip" data-tx-quick="add:50">+50</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:100">+100</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:500">+500</button>
+        <button type="button" class="quick-chip" data-tx-quick="add:1000">+1,000</button>
+        <button type="button" class="quick-chip" data-tx-quick="clear">清除</button>
+      `;
+
+    const html = `
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">${txDraft.isEdit ? '編輯帳目' : '快速記一筆'}</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
+        </div>
+
+        <form id="tx-form" class="modal-body">
+          <!-- Type Tabs -->
+          <div class="segmented" style="width:100%; display:grid; grid-template-columns:repeat(3,1fr);">
+            <button type="button" class="segmented-btn expense ${txDraft.type === 'expense' ? 'active' : ''}" data-tx-type="expense">支出</button>
+            <button type="button" class="segmented-btn income ${txDraft.type === 'income' ? 'active' : ''}" data-tx-type="income">收入</button>
+            <button type="button" class="segmented-btn transfer ${txDraft.type === 'transfer' ? 'active' : ''}" data-tx-type="transfer">同幣別轉帳</button>
+          </div>
+
+          <!-- Amount -->
+          <div class="form-field">
+            <div class="amount-box">
+              <span class="amount-currency-tag ${cur.toLowerCase()}">${cur === 'VND' ? '₫ VND' : 'NT$ TWD'}</span>
+              <input
+                type="text"
+                inputmode="decimal"
+                id="tx-amount-input"
+                class="amount-input num"
+                placeholder="0"
+                autocomplete="off"
+                value="${u.escapeHtml(txDraft.amountRaw)}"
+                required
+              >
+            </div>
+            <div id="tx-amount-preview" style="font-size:12px; color:var(--text-muted); text-align:right; min-height:18px;" class="num">${u.escapeHtml(previewHtml)}</div>
+            <div class="quick-amount-row">${quickChips}</div>
+          </div>
+
+          <!-- Account Picker -->
+          <div class="form-field">
+            <label class="form-label">${txDraft.type === 'transfer' ? '轉出帳戶' : '消費 / 入帳帳戶'}</label>
+            <div class="account-picker-group">
+              <div class="account-group-label">越盾帳戶 (VND)</div>
+              <div class="pill-grid">
+                ${vndAccounts.map((a) => `
+                  <button type="button" class="account-pill ${txDraft.accountId === a.id ? 'selected' : ''}" data-tx-account="${u.escapeHtml(a.id)}">
+                    <span class="account-dot" style="background:${u.escapeHtml(a.color)}"></span>
+                    <span>${u.escapeHtml(a.name)}</span>
+                  </button>
+                `).join('')}
+              </div>
+              <div class="account-group-label">台幣帳戶 (TWD)</div>
+              <div class="pill-grid">
+                ${twdAccounts.map((a) => `
+                  <button type="button" class="account-pill ${txDraft.accountId === a.id ? 'selected' : ''}" data-tx-account="${u.escapeHtml(a.id)}">
+                    <span class="account-dot" style="background:${u.escapeHtml(a.color)}"></span>
+                    <span>${u.escapeHtml(a.name)}</span>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+
+          ${txDraft.type === 'transfer' ? `
+            <div class="form-field">
+              <label class="form-label">轉入帳戶（僅限同為 ${cur} 帳戶）</label>
+              <div class="pill-grid">
+                ${sameCurrencyTargets.length ? sameCurrencyTargets.map((a) => `
+                  <button type="button" class="account-pill ${txDraft.toAccountId === a.id ? 'selected' : ''}" data-tx-to-account="${u.escapeHtml(a.id)}">
+                    <span class="account-dot" style="background:${u.escapeHtml(a.color)}"></span>
+                    <span>${u.escapeHtml(a.name)}</span>
+                  </button>
+                `).join('') : '<div style="font-size:13px; color:var(--danger);">此幣別至少需要 2 個帳戶才能互轉</div>'}
+              </div>
+            </div>
+          ` : `
+            <div class="form-field">
+              <label class="form-label">分類</label>
+              <div class="category-grid">
+                ${cats.map((c) => `
+                  <button type="button" class="category-btn ${txDraft.categoryId === c.id ? 'selected' : ''}" data-tx-category="${u.escapeHtml(c.id)}">
+                    <span class="category-emoji">${u.escapeHtml(c.icon)}</span>
+                    <span>${u.escapeHtml(c.name)}</span>
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          `}
+
+          <!-- Date & Note -->
+          <div class="form-field">
+            <label class="form-label" for="tx-date-input">日期</label>
+            <div class="date-row">
+              <input type="date" id="tx-date-input" class="text-input" style="flex:1;" value="${u.escapeHtml(txDraft.date)}" required>
+              <button type="button" class="btn btn-secondary btn-sm" data-tx-date="today">今天</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-tx-date="yesterday">昨天</button>
+            </div>
+          </div>
+
+          <div class="form-field">
+            <label class="form-label" for="tx-note-input">備註（選填）</label>
+            <input type="text" id="tx-note-input" class="text-input" placeholder="例如：午餐河粉、Grab 車資、全聯採買..." value="${u.escapeHtml(txDraft.note)}">
+          </div>
+        </form>
+
+        <div class="modal-footer">
+          ${txDraft.isEdit ? `
+            <button type="button" class="btn btn-danger-outline" style="margin-right:auto;" data-action="delete-current-tx">刪除</button>
+            <button type="button" class="btn btn-secondary" data-action="close-modal">取消</button>
+            <button type="button" class="btn btn-primary" data-action="save-tx" data-continue="false">儲存變更</button>
+          ` : `
+            <button type="button" class="btn btn-secondary" data-action="save-tx" data-continue="true">儲存並再記一筆</button>
+            <button type="button" class="btn btn-primary" data-action="save-tx" data-continue="false">儲存紀錄</button>
+          `}
+        </div>
       </div>
     `;
 
-    $('#layers-close-btn').addEventListener('click', () => { panel.hidden = true; });
-    panel.querySelectorAll('input[data-layer-key]').forEach((chk) => {
-      chk.addEventListener('change', () => {
-        state.layerVis[chk.dataset.layerKey] = chk.checked;
-        renderMapOverlays();
-      });
-    });
-
-    panel.querySelectorAll('[data-fly-iz]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const iz = (LAYERS_DATA.investmentZones || []).find((x) => x.id === btn.dataset.flyIz);
-        if (!iz || !map) return;
-        if (!state.layerVis.investmentZones) {
-          state.layerVis.investmentZones = true;
-          renderMapOverlays();
-          renderLayersPanel();
-        }
-        const bounds = L.polygon(iz.polygons).getBounds();
-        map.fitBounds(bounds, { padding: [55, 55], maxZoom: 14.5 });
-        panel.hidden = true;
-        showToast(`💎 ${Ltext(iz.name)}（${Ltext(iz.area)}）`);
-      });
-    });
-
-    $('#btn-zoom-core').addEventListener('click', () => {
-      if (map) map.flyTo([10.785, 106.715], 12, { duration: 0.7 });
-      panel.hidden = true;
-    });
-    $('#btn-zoom-region').addEventListener('click', () => {
-      if (map) map.fitBounds([[10.38, 106.42], [11.12, 107.12]], { padding: [25, 25] });
-      panel.hidden = true;
-    });
+    openModal(html);
   }
 
-  function applyMapTiles() {
-    if (!map) return;
-    if (tileLayer) map.removeLayer(tileLayer);
-
-    const isDark = state.mapTheme === 'dark';
-    const mapEl = $('#map');
-    if (mapEl) mapEl.classList.toggle('map-theme-dark', isDark);
-
-    tileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap',
-      maxZoom: 19
-    }).addTo(map);
-    updateMapThemeButton();
-  }
-
-  function updateMapThemeButton() {
-    const isDark = state.mapTheme === 'dark';
-    $('#map-theme-ico').textContent = isDark ? '☀️' : '🌙';
-    $('#map-theme-label').textContent = isDark ? t('map.mapThemeLight') : t('map.mapThemeDark');
-  }
-
-  function renderOfficeMarker() {
-    if (!map) return;
-    if (officeMarker) map.removeLayer(officeMarker);
-    const off = DATA.brand.office;
-    const icon = L.divIcon({
-      className: 'gs-pin-wrap',
-      html: `<div class="gs-pin office-pin">🏢 ${t('map.office')}</div>`,
-      iconSize: [0, 0]
-    });
-    const grabUrl = buildGrabUrl(off.lat, off.lng, 'Citilight Tower - Giang Son Property');
-    officeMarker = L.marker([off.lat, off.lng], { icon })
-      .addTo(map)
-      .bindPopup(`
-        <div class="popup-card">
-          <h4>🏢 ${t('map.officePopupTitle')}</h4>
-          <p>${Ltext(off.address)}<br>${t('map.officePopupSub')}</p>
-          <div class="popup-actions">
-            <a class="popup-btn" href="${off.mapsUrl}" target="_blank" rel="noopener">🧭 ${t('map.btnNavigate')}</a>
-            <a class="popup-btn popup-btn-alt" href="${grabUrl}" target="_blank" rel="noopener">🚗 ${t('map.btnGrab')}</a>
-          </div>
-        </div>
-      `);
-  }
-
-  function getFilteredProjects() {
-    const q = state.search.trim().toLowerCase();
-    let list = DATA.projects.filter((p) => {
-      if (state.cityId !== 'all' && p.cityId !== state.cityId) return false;
-      if (state.status !== 'all' && p.status !== state.status) return false;
-      if (state.district !== 'all' && Ltext(p.district) !== state.district) return false;
-      if (q) {
-        const hay = [
-          p.name.tw, p.name.cn, p.name.en,
-          p.developer,
-          p.district.tw, p.district.cn, p.district.en,
-          p.locationText.tw, p.locationText.en,
-          p.unitTypes.tw, p.unitTypes.en,
-          ...(p.tags.tw || []), ...(p.tags.cn || []), ...(p.tags.en || [])
-        ].join(' ').toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-
-    if (state.userLoc) {
-      list = list.map((p) => ({
-        ...p,
-        _distKm: haversineKm(state.userLoc.lat, state.userLoc.lng, p.lat, p.lng)
-      })).sort((a, b) => a._distKm - b._distKm);
-    }
-    return list;
-  }
-
-  function renderCityChips() {
-    const container = $('#city-chips');
-    const total = DATA.projects.length;
-    let html = `<button type="button" class="chip ${state.cityId === 'all' ? 'active' : ''}" data-city="all">${t('map.allCities')} <span class="chip-count">${total}</span></button>`;
-    DATA.cities.forEach((c) => {
-      const count = DATA.projects.filter((p) => p.cityId === c.id).length;
-      html += `<button type="button" class="chip ${state.cityId === c.id ? 'active' : ''}" data-city="${c.id}">${Ltext(c.name)} <span class="chip-count">${count}</span></button>`;
-    });
-    container.innerHTML = html;
-
-    container.querySelectorAll('.chip').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.cityId = btn.dataset.city;
-        state.district = 'all';
-        renderCityChips();
-        renderDistrictChips();
-        renderProjectsAndMarkers();
-        if (state.cityId !== 'all' && map) {
-          const city = DATA.cities.find((c) => c.id === state.cityId);
-          if (city) map.flyTo(city.center, city.zoom, { duration: 0.7 });
-        }
-      });
-    });
-  }
-
-  function renderStatusChips() {
-    const container = $('#status-chips');
-    const statuses = ['all', 'presale', 'construction', 'ready'];
-    container.innerHTML = statuses.map((s) =>
-      `<button type="button" class="chip ${state.status === s ? 'active' : ''}" data-status="${s}">${t(`status.${s}`)}</button>`
-    ).join('');
-
-    container.querySelectorAll('.chip').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.status = btn.dataset.status;
-        renderStatusChips();
-        renderProjectsAndMarkers();
-      });
-    });
-  }
-
-  function renderDistrictChips() {
-    const container = $('#district-chips');
-    const pool = state.cityId === 'all' ? DATA.projects : DATA.projects.filter((p) => p.cityId === state.cityId);
-    const districts = Array.from(new Set(pool.map((p) => Ltext(p.district)).filter(Boolean)));
-
-    if (districts.length === 0) {
-      container.hidden = true;
+  async function handleSaveTransaction(continueAdding) {
+    if (!txDraft) return;
+    const u = LedgerApp.utils;
+    const acc = getAccountById(txDraft.accountId);
+    if (!acc) {
+      showToast('請選擇一個帳戶', 'danger');
       return;
     }
-    container.hidden = false;
-    let html = `<button type="button" class="chip ${state.district === 'all' ? 'active' : ''}" data-dist="all">${t('map.allDistricts')}</button>`;
-    districts.forEach((d) => {
-      html += `<button type="button" class="chip ${state.district === d ? 'active' : ''}" data-dist="${d}">${d}</button>`;
-    });
-    container.innerHTML = html;
 
-    container.querySelectorAll('.chip').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        state.district = btn.dataset.dist;
-        renderDistrictChips();
-        renderProjectsAndMarkers();
-      });
-    });
-  }
-
-  function renderProjectsAndMarkers() {
-    const list = getFilteredProjects();
-    const listEl = $('#project-list');
-    const hasFilter = state.search.trim() !== '' || state.cityId !== 'all' || state.status !== 'all' || state.district !== 'all';
-
-    $('#project-count').textContent = t('map.projectsCount', { n: list.length });
-    $('#reset-filters-btn').hidden = !hasFilter;
-
-    // 重繪清單
-    if (list.length === 0) {
-      const subText = state.cityId !== 'all' && state.search === '' ? t('map.cityEmptyTip') : t('map.noResultsSub');
-      listEl.innerHTML = `
-        <div class="empty-state">
-          <div class="empty-ico">🏙️</div>
-          <h4>${t('map.noResults')}</h4>
-          <p>${subText}</p>
-          <a href="${DATA.brand.lineUrl}" target="_blank" rel="noopener" class="btn-outline" style="margin-bottom:8px;">💬 ${t('map.btnLine')}</a>
-        </div>
-      `;
-    } else {
-      listEl.innerHTML = list.map((p) => {
-        const cover = p.images && p.images[0] ? p.images[0].src : './assets/icons/og-cover.jpg';
-        const statusLabel = t(`status.${p.status}`);
-        const distBadge = p._distKm !== undefined ? `<span class="badge badge-dist">${t('map.distanceKm', { d: p._distKm.toFixed(1) })}</span>` : '';
-        const tags = (p.tags[state.lang] || p.tags.tw || []).slice(0, 3);
-
-        return `
-          <button type="button" class="project-card ${state.selectedProjectId === p.id ? 'active' : ''}" data-id="${p.id}">
-            <div class="project-card-media">
-              <img src="${cover}" alt="${Ltext(p.name)}" loading="lazy">
-              <div class="card-badges">
-                <span class="badge badge-${p.status}">${statusLabel}</span>
-                <span class="badge badge-dist">${Ltext(p.district)}</span>
-                ${distBadge}
-              </div>
-              <div class="card-price-ribbon">
-                <span class="card-price-main">${formatVndShort(p.unitPriceVnd)} / ㎡</span>
-                <span class="card-price-sub">${p.areaRangeText}</span>
-              </div>
-            </div>
-            <div class="project-card-body">
-              <h3 class="project-card-title">${Ltext(p.name)}</h3>
-              <div class="project-card-dev">
-                <span>${p.developer}</span>
-                <span>${Ltext(p.handover)}</span>
-              </div>
-              <div class="project-card-specs">
-                ${tags.map((tag) => `<span class="spec-pill">${tag}</span>`).join('')}
-              </div>
-              <div class="card-footer-row">
-                <span>${Ltext(p.unitTypes)}</span>
-                <span class="card-detail-cta">${t('map.detailBtn')} ›</span>
-              </div>
-            </div>
-          </button>
-        `;
-      }).join('');
-
-      listEl.querySelectorAll('.project-card').forEach((card) => {
-        card.addEventListener('click', () => {
-          const pid = card.dataset.id;
-          focusProjectOnMap(pid);
-          openProjectModal(pid);
-        });
-      });
+    const parsed = u.evaluateAmountExpression(txDraft.amountRaw);
+    const amount = u.roundCurrencyAmount(parsed, acc.currency);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      showToast('請輸入大於 0 的有效金額', 'danger');
+      const inp = document.getElementById('tx-amount-input');
+      if (inp) inp.focus();
+      return;
     }
 
-    // 重繪地圖地標
-    if (markersLayer) {
-      markersLayer.clearLayers();
-      projectMarkers.clear();
-      renderOfficeMarker();
-
-      list.forEach((p) => {
-        const icon = L.divIcon({
-          className: 'gs-pin-wrap',
-          html: `<div class="gs-pin ${state.selectedProjectId === p.id ? 'active' : ''}">🏢 ${Ltext(p.name).split('–')[0].trim()}</div>`,
-          iconSize: [0, 0]
-        });
-        const marker = L.marker([p.lat, p.lng], { icon }).addTo(markersLayer);
-        marker.on('click', () => {
-          focusProjectOnMap(p.id);
-          openProjectModal(p.id);
-        });
-        projectMarkers.set(p.id, marker);
-      });
-    }
-
-    // 更新手機版底部快速預覽卡
-    const peekEl = $('#mobile-peek');
-    if (peekEl) {
-      const target = list.find((item) => item.id === state.selectedProjectId) || list[0];
-      if (!target) {
-        peekEl.hidden = true;
-      } else {
-        const cover = target.images && target.images[0] ? target.images[0].src : './assets/icons/og-cover.jpg';
-        peekEl.hidden = false;
-        peekEl.innerHTML = `
-          <img src="${cover}" alt="${Ltext(target.name)}">
-          <div class="mobile-peek-info">
-            <div class="mobile-peek-title">${Ltext(target.name)}</div>
-            <div class="mobile-peek-sub">${Ltext(target.district)} ・ ${target.developer}</div>
-            <div class="mobile-peek-price">${formatVndShort(target.unitPriceVnd)} / ㎡</div>
-          </div>
-          <span class="mobile-peek-go">${t('map.detailBtn')} ›</span>
-        `;
-        peekEl.onclick = () => openProjectModal(target.id);
-      }
-    }
-  }
-
-  function focusProjectOnMap(projectId) {
-    state.selectedProjectId = projectId;
-    const p = DATA.projects.find((item) => item.id === projectId);
-    if (p && map) {
-      map.flyTo([p.lat, p.lng], 14, { duration: 0.65 });
-    }
-    $$('.project-card').forEach((c) => c.classList.toggle('active', c.dataset.id === projectId));
-  }
-
-  function updateMobileToggleButton() {
-    $('#mobile-toggle-ico').textContent = state.mobileListOpen ? '🗺️' : '📋';
-    $('#mobile-toggle-label').textContent = state.mobileListOpen ? t('map.viewMap') : t('map.viewList');
-    $('#view-map').classList.toggle('mobile-list-open', state.mobileListOpen);
-  }
-
-  function bindMapControls() {
-    const searchInput = $('#search-input');
-    const clearBtn = $('#search-clear');
-
-    searchInput.addEventListener('input', () => {
-      state.search = searchInput.value;
-      clearBtn.hidden = !state.search;
-      renderProjectsAndMarkers();
-    });
-
-    clearBtn.addEventListener('click', () => {
-      state.search = '';
-      searchInput.value = '';
-      clearBtn.hidden = true;
-      renderProjectsAndMarkers();
-    });
-
-    $('#reset-filters-btn').addEventListener('click', () => {
-      state.search = '';
-      state.cityId = 'all';
-      state.status = 'all';
-      state.district = 'all';
-      state.selectedZoneId = null;
-      searchInput.value = '';
-      clearBtn.hidden = true;
-      renderCityChips();
-      renderStatusChips();
-      renderDistrictChips();
-      renderProjectsAndMarkers();
-      renderMapOverlays();
-    });
-
-    const layersBtn = $('#btn-layers');
-    if (layersBtn) {
-      layersBtn.addEventListener('click', () => {
-        const panel = $('#layers-panel');
-        if (panel) panel.hidden = !panel.hidden;
-      });
-    }
-
-    $('#btn-office').addEventListener('click', () => {
-      state.mobileListOpen = false;
-      updateMobileToggleButton();
-      const off = DATA.brand.office;
-      if (map) {
-        map.flyTo([off.lat, off.lng], 15, { duration: 0.7 });
-        setTimeout(() => {
-          if (officeMarker) officeMarker.openPopup();
-        }, 720);
-      }
-    });
-
-    $('#btn-nearest').addEventListener('click', () => {
-      if (!navigator.geolocation) {
-        showToast(t('map.locationDenied'));
+    if (txDraft.type === 'transfer') {
+      const toAcc = getAccountById(txDraft.toAccountId);
+      if (!toAcc || toAcc.id === acc.id || toAcc.currency !== acc.currency) {
+        showToast('請選擇同幣別的轉入帳戶', 'danger');
         return;
       }
-      showToast(t('map.locating'));
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          state.userLoc = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-          renderProjectsAndMarkers();
-          const sorted = getFilteredProjects();
-          if (sorted.length > 0) {
-            showToast(t('map.nearestDone', { name: Ltext(sorted[0].name) }));
-            focusProjectOnMap(sorted[0].id);
-          }
-        },
-        () => showToast(t('map.locationDenied')),
-        { enableHighAccuracy: true, timeout: 8000 }
+    }
+
+    const now = Date.now();
+    const record = {
+      id: txDraft.id || u.generateId('tx'),
+      type: txDraft.type,
+      currency: acc.currency,
+      amount,
+      accountId: acc.id,
+      toAccountId: txDraft.type === 'transfer' ? txDraft.toAccountId : null,
+      categoryId: txDraft.type === 'transfer' ? null : txDraft.categoryId,
+      date: txDraft.date || u.todayISO(),
+      note: (txDraft.note || '').trim(),
+      createdAt: txDraft.createdAt || now,
+      updatedAt: now
+    };
+
+    await LedgerApp.db.putTransaction(record);
+    await LedgerApp.db.setSetting('lastAccountId', acc.id);
+    if (record.type !== 'transfer' && record.categoryId) {
+      const nextMap = Object.assign({}, (appState.settings && appState.settings.lastCategoryByType) || {});
+      nextMap[record.type] = record.categoryId;
+      await LedgerApp.db.setSetting('lastCategoryByType', nextMap);
+    }
+
+    appState = await LedgerApp.db.getAll();
+    const txMonth = u.monthKeyFromDate(record.date);
+
+    // Real-time budget alert check for expenses
+    let triggeredAlert = null;
+    if (record.type === 'expense') {
+      const statuses = LedgerApp.analytics.computeBudgetStatuses(
+        record.currency,
+        appState.budgets,
+        appState.transactions,
+        appState.categories,
+        txMonth
       );
-    });
-
-    $('#btn-map-theme').addEventListener('click', () => {
-      state.mapTheme = state.mapTheme === 'dark' ? 'light' : 'dark';
-      localStorage.setItem('gs_map_theme', state.mapTheme);
-      applyMapTiles();
-    });
-
-    $('#btn-mobile-toggle').addEventListener('click', () => {
-      state.mobileListOpen = !state.mobileListOpen;
-      updateMobileToggleButton();
-    });
-  }
-
-  // =========================================================================
-  // 4. 建案詳情彈窗與圖片全螢幕燈箱
-  // =========================================================================
-  function openProjectModal(projectId) {
-    const p = DATA.projects.find((item) => item.id === projectId);
-    if (!p) return;
-    state.selectedProjectId = projectId;
-
-    const images = p.images || [];
-    const activeImg = images[0] || { src: './assets/icons/og-cover.jpg', caption: { tw: '' } };
-    const grabUrl = buildGrabUrl(p.lat, p.lng, Ltext(p.name));
-
-    // 以目前匯率換算參考最低總價
-    const usdMin = p.totalPriceMinVnd / state.rates.VND;
-    const approxText = state.lang === 'en'
-      ? t('map.approxConvert', {
-          twd: ((usdMin * state.rates.TWD) / 1e6).toFixed(2),
-          usd: Math.round(usdMin / 1000).toLocaleString()
-        })
-      : t('map.approxConvert', {
-          twd: Math.round((usdMin * state.rates.TWD) / 10000).toLocaleString(),
-          usd: (usdMin / 10000).toFixed(1)
-        });
-
-    const tags = p.tags[state.lang] || p.tags.tw || [];
-
-    $('#modal-body').innerHTML = `
-      <div class="modal-hero">
-        <img id="modal-main-img" class="modal-hero-img" src="${activeImg.src}" alt="${Ltext(p.name)}">
-        <div class="modal-hero-caption">
-          <span id="modal-main-caption">${Ltext(activeImg.caption)}</span>
-          <span class="zoom-pill">🔍 ${t('map.gallery').split('（')[0]}</span>
-        </div>
-      </div>
-
-      ${images.length > 1 ? `
-        <div class="thumb-strip" id="modal-thumbs">
-          ${images.map((img, idx) => `
-            <button type="button" class="thumb-item ${idx === 0 ? 'active' : ''}" data-idx="${idx}">
-              <img src="${img.src}" alt="${Ltext(img.caption)}">
-            </button>
-          `).join('')}
-        </div>
-      ` : ''}
-
-      <div class="modal-content">
-        <div class="modal-title-row">
-          <span class="badge badge-${p.status}">${t(`status.${p.status}`)}</span>
-          <h2>${Ltext(p.name)}</h2>
-        </div>
-        <div class="modal-subtitle">${p.developer} ・ ${Ltext(p.locationText)}</div>
-
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <small>${t('map.pricePerSqm')}</small>
-            <strong>${Ltext(p.pricePerSqmText)}</strong>
-          </div>
-          <div class="kpi-card">
-            <small>${t('map.totalPrice')}</small>
-            <strong>${Ltext(p.totalPriceRangeText)}</strong>
-          </div>
-          <div class="kpi-card">
-            <small>${t('map.area')}</small>
-            <strong>${p.areaRangeText}</strong>
-          </div>
-          <div class="kpi-card">
-            <small>${t('map.handover')}</small>
-            <strong>${Ltext(p.handover)}</strong>
-          </div>
-        </div>
-        <p class="fx-approx">≈ ${approxText}</p>
-
-        <div class="modal-actions-grid">
-          <a href="${DATA.brand.lineUrl}" target="_blank" rel="noopener" class="btn-line-primary">
-            <span>💬</span><span>${t('map.btnLine')}</span>
-          </a>
-          <button type="button" id="modal-copy-inq" class="btn-outline">
-            <span>📋</span><span>${t('map.btnCopyInquiry')}</span>
-          </button>
-          <a href="${p.mapsUrl}" target="_blank" rel="noopener" class="btn-outline">
-            <span>🧭</span><span>${t('map.btnNavigate')}</span>
-          </a>
-          <a href="${grabUrl}" target="_blank" rel="noopener" class="btn-grab">
-            <span>🚗</span><span>${t('map.btnGrab')}</span>
-          </a>
-        </div>
-        <button type="button" id="modal-to-roi" class="btn-gold-full" style="margin-bottom: 18px;">
-          <span>🧮</span><span>${t('map.btnCalc')}</span>
-        </button>
-
-        <div class="spec-table">
-          <div class="spec-row"><span>${t('map.developer')}</span><div>${p.developer}</div></div>
-          <div class="spec-row"><span>${t('map.district')}</span><div>${Ltext(p.locationText)}</div></div>
-          <div class="spec-row"><span>${t('map.unitTypes')}</span><div>${Ltext(p.unitTypes)}</div></div>
-          <div class="spec-row"><span>${t('map.ownership')}</span><div>${Ltext(p.ownership)}</div></div>
-          <div class="spec-row"><span>${t('map.scale')}</span><div>${Ltext(p.scale)}</div></div>
-        </div>
-
-        <div class="modal-section">
-          <h4>${t('map.highlights')}</h4>
-          <div class="project-card-specs">
-            ${tags.map((tag) => `<span class="spec-pill">${tag}</span>`).join('')}
-          </div>
-        </div>
-
-        <div class="modal-section">
-          <h4>${t('map.intro')}</h4>
-          <p>${Ltext(p.summary)}</p>
-        </div>
-
-        <div class="disclaimer-box">
-          <strong>${t('map.disclaimerTitle')}</strong>
-          ${Ltext(p.disclaimer)}
-        </div>
-      </div>
-    `;
-
-    let currentImgIdx = 0;
-    const mainImg = $('#modal-main-img');
-    const mainCap = $('#modal-main-caption');
-
-    mainImg.addEventListener('click', () => openLightbox(images, currentImgIdx));
-
-    $$('#modal-thumbs .thumb-item').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        currentImgIdx = Number(btn.dataset.idx);
-        const target = images[currentImgIdx];
-        mainImg.src = target.src;
-        mainCap.textContent = Ltext(target.caption);
-        $$('#modal-thumbs .thumb-item').forEach((b) => b.classList.toggle('active', b === btn));
-      });
-    });
-
-    $('#modal-copy-inq').addEventListener('click', () => {
-      const msg = t('map.inquiryTemplate', { name: Ltext(p.name) });
-      copyText(msg, t('map.copiedInquiry'));
-    });
-
-    $('#modal-to-roi').addEventListener('click', () => {
-      applyProjectToRoi(p);
-      closeProjectModal();
-      window._gsSwitchTab('roi');
-    });
-
-    $('#project-modal').hidden = false;
-  }
-
-  function closeProjectModal() {
-    $('#project-modal').hidden = true;
-  }
-
-  function openLightbox(images, startIdx) {
-    if (!images || images.length === 0) return;
-    state.lightboxImages = images;
-    state.lightboxIndex = startIdx;
-    renderLightboxFrame();
-    $('#lightbox').hidden = false;
-  }
-
-  function renderLightboxFrame() {
-    const img = state.lightboxImages[state.lightboxIndex];
-    if (!img) return;
-    $('#lb-img').src = img.src;
-    $('#lb-caption').textContent = `${state.lightboxIndex + 1} / ${state.lightboxImages.length}　${Ltext(img.caption)}`;
-  }
-
-  function bindModalAndLightbox() {
-    $('#modal-close').addEventListener('click', closeProjectModal);
-    $('#project-modal').addEventListener('click', (e) => {
-      if (e.target.id === 'project-modal') closeProjectModal();
-    });
-
-    $('#lb-close').addEventListener('click', () => { $('#lightbox').hidden = true; });
-    $('#lightbox').addEventListener('click', (e) => {
-      if (e.target.id === 'lightbox') $('#lightbox').hidden = true;
-    });
-    $('#lb-prev').addEventListener('click', () => {
-      state.lightboxIndex = (state.lightboxIndex - 1 + state.lightboxImages.length) % state.lightboxImages.length;
-      renderLightboxFrame();
-    });
-    $('#lb-next').addEventListener('click', () => {
-      state.lightboxIndex = (state.lightboxIndex + 1) % state.lightboxImages.length;
-      renderLightboxFrame();
-    });
-
-    document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') {
-        if (!$('#lightbox').hidden) $('#lightbox').hidden = true;
-        else if (!$('#project-modal').hidden) closeProjectModal();
-      } else if (!$('#lightbox').hidden) {
-        if (e.key === 'ArrowLeft') $('#lb-prev').click();
-        if (e.key === 'ArrowRight') $('#lb-next').click();
+      const relevant = statuses.filter(
+        (b) => (b.isOverall || b.categoryId === record.categoryId) && (b.status === 'exceeded' || b.status === 'warning')
+      );
+      if (relevant.length) {
+        relevant.sort((a, b) => (a.status === 'exceeded' ? -1 : 1) - (b.status === 'exceeded' ? -1 : 1));
+        triggeredAlert = relevant[0];
       }
-    });
-  }
-
-  // =========================================================================
-  // 5. 跨國買房匯率換算（自動抓取即時匯率 + 離線快取 + 自訂微調）
-  // =========================================================================
-  function loadSavedRates() {
-    try {
-      const saved = JSON.parse(localStorage.getItem('gs_rates_v1') || 'null');
-      if (saved && saved.rates && saved.rates.VND) {
-        state.rates = Object.assign({}, DATA.fallbackRatesPerUsd, saved.rates);
-        state.rateSource = saved.source || 'fallback';
-      }
-    } catch (_) {}
-  }
-
-  function saveRates() {
-    try {
-      localStorage.setItem('gs_rates_v1', JSON.stringify({
-        rates: state.rates,
-        source: state.rateSource,
-        updatedAt: Date.now()
-      }));
-    } catch (_) {}
-  }
-
-  function fetchLiveRates(forceToast) {
-    if (state.rateSource === 'custom' && !forceToast) return;
-    fetch('https://open.er-api.com/v6/latest/USD')
-      .then((res) => res.json())
-      .then((json) => {
-        if (json && json.result === 'success' && json.rates && json.rates.VND) {
-          CURRENCIES.forEach((c) => {
-            if (json.rates[c.code]) state.rates[c.code] = json.rates[c.code];
-          });
-          state.rateSource = 'live';
-          saveRates();
-          renderRateSection();
-          calculateRoi();
-          if (forceToast) showToast(t('rate.liveBadge'));
-        }
-      })
-      .catch(() => {
-        if (forceToast) showToast(t('rate.fallbackBadge'));
-      });
-  }
-
-  function formatReadableUnit(code, amount) {
-    if (!isFinite(amount) || amount <= 0) return '';
-    if (code === 'VND') {
-      if (state.lang === 'en') {
-        return t('rate.readableVnd', { n: (amount / 1e9).toFixed(2) });
-      }
-      return t('rate.readableVnd', { n: (amount / 1e8).toFixed(2) });
     }
-    if (state.lang !== 'en' && amount >= 10000) {
-      return `${t('rate.readableWan', { n: (amount / 10000).toFixed(1) })} ${t(`rate.currencies.${code}.name`)}`;
+
+    renderApp();
+
+    if (triggeredAlert) {
+      if (triggeredAlert.status === 'exceeded') {
+        showToast(`🚨 提醒：${triggeredAlert.label}已超支（${triggeredAlert.pct.toFixed(0)}%）！`, 'danger');
+      } else {
+        showToast(`⚠️ 提醒：${triggeredAlert.label}已達預算 ${triggeredAlert.pct.toFixed(0)}%！`, 'warning');
+      }
+    } else {
+      showToast(txDraft.isEdit ? '已更新帳目紀錄' : `已記帳 ${u.formatCurrency(record.amount, record.currency)}`, 'success');
     }
-    return '';
+
+    if (continueAdding && !txDraft.isEdit) {
+      txDraft.amountRaw = '';
+      txDraft.note = '';
+      renderTxModal();
+      setTimeout(() => {
+        const inp = document.getElementById('tx-amount-input');
+        if (inp) inp.focus();
+      }, 30);
+    } else {
+      closeModal();
+    }
   }
 
-  function renderRateSection() {
-    const badgeKey =
-      state.rateSource === 'live' ? 'rate.liveBadge' :
-      state.rateSource === 'custom' ? 'rate.customBadge' : 'rate.fallbackBadge';
-    $('#rate-status-badge').textContent = t(badgeKey);
+  async function handleDeleteCurrentTx() {
+    if (!txDraft || !txDraft.id) return;
+    if (!global.confirm('確定要刪除這筆帳目紀錄嗎？')) return;
+    await LedgerApp.db.deleteTransaction(txDraft.id);
+    appState = await LedgerApp.db.getAll();
+    closeModal();
+    renderApp();
+    showToast('已刪除該筆紀錄', 'success');
+  }
 
-    // 快捷房產金額按鈕
-    const presets = t('rate.presetLabels') || [];
-    $('#rate-presets').innerHTML = presets.map((p, idx) =>
-      `<button type="button" class="preset-btn" data-pidx="${idx}">${p.label}</button>`
-    ).join('');
-    $$('#rate-presets .preset-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const p = presets[Number(btn.dataset.pidx)];
-        state.baseUsdAmount = p.val / state.rates[p.code];
-        syncCurrencyInputs(null);
-      });
-    });
+  function openBudgetModal(currency, existingBudget) {
+    const u = LedgerApp.utils;
+    const cur = existingBudget ? existingBudget.currency : (currency || 'VND');
+    const expCats = appState.categories.filter((c) => c.type === 'expense');
+    const selectedCat = existingBudget ? existingBudget.categoryId : '__ALL__';
+    const limitVal = existingBudget ? existingBudget.limit : '';
+    const thresholdPct = existingBudget ? Math.round((existingBudget.alertThreshold || 0.8) * 100) : 80;
 
-    // 自訂匯率欄位
-    $('#custom-rate-inputs').innerHTML = CURRENCIES.filter((c) => c.code !== 'USD').map((c) => `
-      <div class="custom-rate-item">
-        <label>${c.flag} ${c.code}</label>
-        <input type="number" step="any" data-rate-code="${c.code}" value="${Number(state.rates[c.code].toFixed(2))}">
+    openModal(`
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">${existingBudget ? '編輯' : '新增'}${cur === 'VND' ? '越盾 (VND)' : '台幣 (TWD)'}每月預算</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
+        </div>
+        <form id="budget-form" class="modal-body" data-id="${u.escapeHtml(existingBudget ? existingBudget.id : '')}" data-currency="${cur}">
+          <div class="form-field">
+            <label class="form-label" for="budget-cat-select">預算範圍</label>
+            <select id="budget-cat-select" class="text-input">
+              <option value="__ALL__" ${selectedCat === '__ALL__' ? 'selected' : ''}>${cur === 'VND' ? '🇻🇳 越盾每月總預算' : '🇹🇼 台幣每月總預算'}</option>
+              ${expCats.map((c) => `<option value="${u.escapeHtml(c.id)}" ${selectedCat === c.id ? 'selected' : ''}>${u.escapeHtml(c.icon)} ${u.escapeHtml(c.name)}</option>`).join('')}
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="budget-limit-input">每月預算上限 (${cur === 'VND' ? '₫' : 'NT$'})</label>
+            <input type="text" inputmode="decimal" id="budget-limit-input" class="text-input num" placeholder="${cur === 'VND' ? '例如：15000000 或 15m' : '例如：20000'}" value="${u.escapeHtml(limitVal)}" required>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="budget-threshold-select">預警提醒門檻</label>
+            <select id="budget-threshold-select" class="text-input">
+              <option value="70" ${thresholdPct === 70 ? 'selected' : ''}>使用達 70% 時黃色預警</option>
+              <option value="80" ${thresholdPct === 80 ? 'selected' : ''}>使用達 80% 時黃色預警（建議）</option>
+              <option value="90" ${thresholdPct === 90 ? 'selected' : ''}>使用達 90% 時黃色預警</option>
+            </select>
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">取消</button>
+          <button type="button" class="btn btn-primary" data-action="save-budget">儲存預算</button>
+        </div>
       </div>
-    `).join('');
-    $$('#custom-rate-inputs input').forEach((inp) => {
-      inp.addEventListener('input', () => {
-        const v = parseFloat(inp.value);
-        if (v > 0) {
-          state.rates[inp.dataset.rateCode] = v;
-          state.rateSource = 'custom';
-          saveRates();
-          $('#rate-status-badge').textContent = t('rate.customBadge');
-          syncCurrencyInputs(null);
-          calculateRoi();
-        }
-      });
+    `);
+  }
+
+  async function handleSaveBudget() {
+    const u = LedgerApp.utils;
+    const form = document.getElementById('budget-form');
+    if (!form) return;
+    const currency = form.getAttribute('data-currency') || 'VND';
+    const existingId = form.getAttribute('data-id');
+    const categoryId = document.getElementById('budget-cat-select').value;
+    const rawLimit = document.getElementById('budget-limit-input').value;
+    const threshold = Number(document.getElementById('budget-threshold-select').value) / 100;
+
+    const parsed = u.evaluateAmountExpression(rawLimit);
+    const limit = u.roundCurrencyAmount(parsed, currency);
+    if (!Number.isFinite(limit) || limit <= 0) {
+      showToast('請輸入大於 0 的預算上限金額', 'danger');
+      return;
+    }
+
+    // Prevent duplicate budget for same currency + category
+    const duplicate = appState.budgets.find(
+      (b) => b.currency === currency && b.categoryId === categoryId && b.id !== existingId
+    );
+    const id = existingId || (duplicate ? duplicate.id : u.generateId('bdg'));
+
+    await LedgerApp.db.putBudget({
+      id,
+      currency,
+      categoryId,
+      limit,
+      alertThreshold: threshold || 0.8
     });
 
-    // 五大幣別輸入卡
-    $('#currency-list').innerHTML = CURRENCIES.map((c) => {
-      const info = t(`rate.currencies.${c.code}`);
-      const val = state.baseUsdAmount * state.rates[c.code];
-      return `
-        <div class="currency-card">
-          <div class="curr-code">
-            <span class="curr-flag">${c.flag}</span>
-            <div>
-              <strong>${c.code}</strong>
-              <small>${info.name}</small>
+    appState = await LedgerApp.db.getAll();
+    closeModal();
+    renderApp();
+    showToast('已儲存每月預算設定', 'success');
+  }
+
+  function openAccountModal(existingAccount) {
+    const u = LedgerApp.utils;
+    const acc = existingAccount || null;
+    const colors = ['#D97706', '#2563EB', '#15803D', '#0284C7', '#DC2626', '#4F46E5', '#E11D48', '#0F766E', '#7C3AED'];
+    const selectedColor = acc ? acc.color : '#0F766E';
+
+    openModal(`
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">${acc ? '編輯帳戶設定' : '新增消費帳戶'}</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
+        </div>
+        <form id="account-form" class="modal-body" data-id="${u.escapeHtml(acc ? acc.id : '')}">
+          <div class="form-field">
+            <label class="form-label" for="acc-name-input">帳戶名稱</label>
+            <input type="text" id="acc-name-input" class="text-input" placeholder="例如：越盾儲蓄帳戶" value="${u.escapeHtml(acc ? acc.name : '')}" required>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="acc-currency-select">幣別</label>
+            <select id="acc-currency-select" class="text-input" ${acc ? 'disabled' : ''}>
+              <option value="VND" ${!acc || acc.currency === 'VND' ? 'selected' : ''}>越盾 (VND ₫)</option>
+              <option value="TWD" ${acc && acc.currency === 'TWD' ? 'selected' : ''}>台幣 (TWD NT$)</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="acc-balance-input">期初餘額（開始記帳前的帳戶餘額）</label>
+            <input type="text" inputmode="decimal" id="acc-balance-input" class="text-input num" placeholder="0" value="${u.escapeHtml(acc ? acc.initialBalance : 0)}">
+          </div>
+          <div class="form-field">
+            <label class="form-label">識別色彩</label>
+            <div class="pill-grid">
+              ${colors.map((c) => `
+                <label style="cursor:pointer;">
+                  <input type="radio" name="acc-color" value="${c}" ${selectedColor === c ? 'checked' : ''} style="display:none;">
+                  <span class="account-pill" style="padding:8px; ${selectedColor === c ? 'border-color:var(--text);' : ''}">
+                    <span class="account-dot" style="width:18px; height:18px; background:${c};"></span>
+                  </span>
+                </label>
+              `).join('')}
             </div>
           </div>
-          <div class="curr-input-wrap">
-            <input class="curr-input" type="text" inputmode="decimal" data-curr="${c.code}" value="${Math.round(val).toLocaleString('en-US')}">
-            <div class="curr-readable" data-readable="${c.code}">${formatReadableUnit(c.code, val)}</div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">取消</button>
+          <button type="button" class="btn btn-primary" data-action="save-account">儲存帳戶</button>
+        </div>
+      </div>
+    `);
+  }
+
+  async function handleSaveAccount() {
+    const u = LedgerApp.utils;
+    const form = document.getElementById('account-form');
+    if (!form) return;
+    const existingId = form.getAttribute('data-id');
+    const existing = existingId ? appState.accounts.find((a) => a.id === existingId) : null;
+
+    const name = document.getElementById('acc-name-input').value.trim();
+    if (!name) {
+      showToast('請輸入帳戶名稱', 'danger');
+      return;
+    }
+
+    const currency = existing ? existing.currency : document.getElementById('acc-currency-select').value;
+    const rawBal = document.getElementById('acc-balance-input').value.trim();
+    const parsedBal = rawBal === '' ? 0 : u.evaluateAmountExpression(rawBal);
+    if (!Number.isFinite(parsedBal)) {
+      showToast('期初餘額格式無效', 'danger');
+      return;
+    }
+
+    const checkedColor = form.querySelector('input[name="acc-color"]:checked');
+    const color = checkedColor ? checkedColor.value : (existing ? existing.color : '#0F766E');
+
+    const record = {
+      id: existing ? existing.id : u.generateId('acc'),
+      name,
+      shortLabel: name.slice(0, 8),
+      currency,
+      type: existing ? existing.type : 'bank',
+      initialBalance: u.roundCurrencyAmount(parsedBal, currency),
+      color,
+      order: existing ? existing.order : appState.accounts.length + 1,
+      archived: false
+    };
+
+    await LedgerApp.db.putAccount(record);
+    appState = await LedgerApp.db.getAll();
+    closeModal();
+    renderApp();
+    showToast(`已儲存帳戶「${record.name}」`, 'success');
+  }
+
+  function openCategoryModal() {
+    openModal(`
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">新增自訂分類</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
+        </div>
+        <form id="category-form" class="modal-body">
+          <div class="form-field">
+            <label class="form-label" for="cat-type-select">類型</label>
+            <select id="cat-type-select" class="text-input">
+              <option value="expense">支出分類</option>
+              <option value="income">收入分類</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="cat-name-input">分類名稱</label>
+            <input type="text" id="cat-name-input" class="text-input" placeholder="例如：寵物用品、健身房..." required>
+          </div>
+          <div class="form-field">
+            <label class="form-label" for="cat-icon-input">圖示 (Emoji)</label>
+            <input type="text" id="cat-icon-input" class="text-input" value="🏷️" maxlength="4">
+          </div>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">取消</button>
+          <button type="button" class="btn btn-primary" data-action="save-category">新增分類</button>
+        </div>
+      </div>
+    `);
+  }
+
+  async function handleSaveCategory() {
+    const u = LedgerApp.utils;
+    const type = document.getElementById('cat-type-select').value;
+    const name = document.getElementById('cat-name-input').value.trim();
+    const icon = document.getElementById('cat-icon-input').value.trim() || '🏷️';
+    if (!name) {
+      showToast('請輸入分類名稱', 'danger');
+      return;
+    }
+
+    const palette = ['#0F766E', '#2563EB', '#EA580C', '#7C3AED', '#DB2777', '#16A34A', '#D97706'];
+    const color = palette[appState.categories.length % palette.length];
+
+    await LedgerApp.db.putCategory({
+      id: u.generateId('cat-custom'),
+      name,
+      type,
+      icon,
+      color,
+      order: appState.categories.length + 1
+    });
+
+    appState = await LedgerApp.db.getAll();
+    closeModal();
+    renderApp();
+    showToast(`已新增分類「${name}」`, 'success');
+  }
+
+  function openJsonImportPreview(parsed) {
+    openModal(`
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">確認還原 JSON 備份</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
+        </div>
+        <div class="modal-body">
+          <div style="font-size:14px; line-height:1.7;">
+            已讀取備份檔案內容：<br>
+            • 帳戶：<strong>${parsed.accounts.length}</strong> 個<br>
+            • 交易紀錄：<strong>${parsed.transactions.length}</strong> 筆<br>
+            • 預算設定：<strong>${parsed.budgets.length}</strong> 項
+          </div>
+          <div style="font-size:12.5px; color:var(--text-muted);">
+            「合併匯入」會保留現有資料並補上備份檔中的紀錄；「完全覆蓋」則會以備份檔內容取代目前所有資料。
           </div>
         </div>
-      `;
-    }).join('');
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">取消</button>
+          <button type="button" class="btn btn-secondary" id="btn-json-merge">合併匯入</button>
+          <button type="button" class="btn btn-primary" id="btn-json-replace">完全覆蓋還原</button>
+        </div>
+      </div>
+    `);
 
-    $$('.curr-input').forEach((inp) => {
-      inp.addEventListener('focus', () => {
-        const raw = inp.value.replace(/,/g, '');
-        inp.value = raw;
-        inp.select();
-      });
-      inp.addEventListener('blur', () => {
-        const num = parseFloat(inp.value.replace(/,/g, ''));
-        if (isFinite(num)) inp.value = Math.round(num).toLocaleString('en-US');
-      });
-      inp.addEventListener('input', () => {
-        const clean = parseFloat(inp.value.replace(/,/g, ''));
-        if (!isFinite(clean) || clean < 0) return;
-        const code = inp.dataset.curr;
-        state.baseUsdAmount = clean / state.rates[code];
-        syncCurrencyInputs(code);
-      });
+    document.getElementById('btn-json-merge').addEventListener('click', async () => {
+      appState = await LedgerApp.db.mergeData(parsed);
+      closeModal();
+      renderApp();
+      showToast(`已合併匯入 ${parsed.transactions.length} 筆交易紀錄`, 'success');
+    });
+
+    document.getElementById('btn-json-replace').addEventListener('click', async () => {
+      appState = await LedgerApp.db.replaceAllData(parsed);
+      applyTheme((appState.settings && appState.settings.theme) || 'light');
+      closeModal();
+      renderApp();
+      showToast('已完整還原備份資料', 'success');
     });
   }
 
-  function syncCurrencyInputs(skipCode) {
-    CURRENCIES.forEach((c) => {
-      const val = state.baseUsdAmount * state.rates[c.code];
-      const inp = document.querySelector(`.curr-input[data-curr="${c.code}"]`);
-      const readable = document.querySelector(`[data-readable="${c.code}"]`);
-      if (inp && c.code !== skipCode) {
-        inp.value = Math.round(val).toLocaleString('en-US');
+  function bindGlobalEvents() {
+    const u = LedgerApp.utils;
+
+    // Click delegation
+    document.addEventListener('click', async (event) => {
+      const target = event.target.closest('button, [data-action], [data-view]');
+      if (!target) {
+        if (event.target.id === 'modal-root') closeModal();
+        return;
       }
-      if (readable) {
-        readable.textContent = formatReadableUnit(c.code, val);
+
+      // Navigation views
+      const viewName = target.getAttribute('data-view');
+      if (viewName && VIEW_TITLES[viewName]) {
+        uiState.view = viewName;
+        renderApp();
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        return;
+      }
+
+      // Transaction Modal internal selectors
+      const txType = target.getAttribute('data-tx-type');
+      if (txType && txDraft) {
+        txDraft.type = txType;
+        renderTxModal();
+        return;
+      }
+
+      const txAcc = target.getAttribute('data-tx-account');
+      if (txAcc && txDraft) {
+        txDraft.accountId = txAcc;
+        renderTxModal();
+        return;
+      }
+
+      const txToAcc = target.getAttribute('data-tx-to-account');
+      if (txToAcc && txDraft) {
+        txDraft.toAccountId = txToAcc;
+        renderTxModal();
+        return;
+      }
+
+      const txCat = target.getAttribute('data-tx-category');
+      if (txCat && txDraft) {
+        txDraft.categoryId = txCat;
+        renderTxModal();
+        return;
+      }
+
+      const txDate = target.getAttribute('data-tx-date');
+      if (txDate && txDraft) {
+        txDraft.date = txDate === 'today' ? u.todayISO() : u.yesterdayISO();
+        const inp = document.getElementById('tx-date-input');
+        if (inp) inp.value = txDraft.date;
+        return;
+      }
+
+      const quickOp = target.getAttribute('data-tx-quick');
+      if (quickOp && txDraft) {
+        const acc = getAccountById(txDraft.accountId);
+        const cur = acc ? acc.currency : 'VND';
+        const currentVal = u.evaluateAmountExpression(txDraft.amountRaw);
+        const safeCurrent = Number.isFinite(currentVal) && currentVal > 0 ? currentVal : 0;
+
+        if (quickOp === 'clear') {
+          txDraft.amountRaw = '';
+        } else if (quickOp === 'mul1000') {
+          txDraft.amountRaw = safeCurrent > 0 ? String(Math.round(safeCurrent * 1000)) : '1000';
+        } else if (quickOp.startsWith('add:')) {
+          const delta = Number(quickOp.split(':')[1]) || 0;
+          txDraft.amountRaw = String(u.roundCurrencyAmount(safeCurrent + delta, cur));
+        }
+
+        const inp = document.getElementById('tx-amount-input');
+        const preview = document.getElementById('tx-amount-preview');
+        if (inp) {
+          inp.value = txDraft.amountRaw;
+          inp.focus();
+        }
+        if (preview) {
+          const val = u.evaluateAmountExpression(txDraft.amountRaw);
+          preview.textContent = txDraft.amountRaw && Number.isFinite(val) && val > 0
+            ? `= ${u.formatCurrency(u.roundCurrencyAmount(val, cur), cur)}`
+            : '';
+        }
+        return;
+      }
+
+      // General Actions
+      const action = target.getAttribute('data-action');
+      if (!action) return;
+
+      if (action === 'open-quick-add') {
+        openTxModal();
+      } else if (action === 'quick-add-account') {
+        openTxModal({ accountId: target.getAttribute('data-id') });
+      } else if (action === 'edit-tx') {
+        const tx = appState.transactions.find((t) => t.id === target.getAttribute('data-id'));
+        if (tx) openTxModal({ tx });
+      } else if (action === 'close-modal') {
+        closeModal();
+      } else if (action === 'save-tx') {
+        await handleSaveTransaction(target.getAttribute('data-continue') === 'true');
+      } else if (action === 'delete-current-tx') {
+        await handleDeleteCurrentTx();
+      } else if (action === 'prev-month') {
+        uiState.monthKey = u.shiftMonthKey(uiState.monthKey, -1);
+        renderApp();
+      } else if (action === 'next-month') {
+        uiState.monthKey = u.shiftMonthKey(uiState.monthKey, 1);
+        renderApp();
+      } else if (action === 'reset-month') {
+        uiState.monthKey = u.todayISO().slice(0, 7);
+        renderApp();
+      } else if (action === 'toggle-theme') {
+        const next = (appState.settings && appState.settings.theme) === 'dark' ? 'light' : 'dark';
+        await LedgerApp.db.setSetting('theme', next);
+        appState.settings.theme = next;
+        applyTheme(next);
+      } else if (action === 'filter-account') {
+        uiState.filters = {
+          currency: 'ALL',
+          accountId: target.getAttribute('data-id'),
+          type: 'ALL',
+          categoryId: 'ALL',
+          search: ''
+        };
+        uiState.view = 'ledger';
+        renderApp();
+      } else if (action === 'filter-category') {
+        uiState.filters = {
+          currency: target.getAttribute('data-currency') || 'ALL',
+          accountId: 'ALL',
+          type: 'expense',
+          categoryId: target.getAttribute('data-id'),
+          search: ''
+        };
+        uiState.view = 'ledger';
+        renderApp();
+      } else if (action === 'reset-filters') {
+        uiState.filters = { currency: 'ALL', accountId: 'ALL', type: 'ALL', categoryId: 'ALL', search: '' };
+        renderApp();
+      } else if (action === 'set-report-currency') {
+        uiState.reportCurrency = target.getAttribute('data-currency');
+        renderApp();
+      } else if (action === 'set-budget-currency') {
+        uiState.budgetCurrency = target.getAttribute('data-currency');
+        renderApp();
+      } else if (action === 'open-budget-modal') {
+        openBudgetModal(target.getAttribute('data-currency'));
+      } else if (action === 'edit-budget') {
+        const b = appState.budgets.find((x) => x.id === target.getAttribute('data-id'));
+        if (b) openBudgetModal(b.currency, b);
+      } else if (action === 'save-budget') {
+        await handleSaveBudget();
+      } else if (action === 'delete-budget') {
+        const id = target.getAttribute('data-id');
+        if (global.confirm('確定要刪除此預算設定嗎？')) {
+          await LedgerApp.db.deleteBudget(id);
+          appState = await LedgerApp.db.getAll();
+          renderApp();
+          showToast('已刪除預算設定', 'success');
+        }
+      } else if (action === 'open-account-modal') {
+        openAccountModal(null);
+      } else if (action === 'edit-account') {
+        const acc = appState.accounts.find((a) => a.id === target.getAttribute('data-id'));
+        if (acc) openAccountModal(acc);
+      } else if (action === 'save-account') {
+        await handleSaveAccount();
+      } else if (action === 'open-category-modal') {
+        openCategoryModal();
+      } else if (action === 'save-category') {
+        await handleSaveCategory();
+      } else if (action === 'delete-category') {
+        const id = target.getAttribute('data-id');
+        if (global.confirm('確定要刪除此自訂分類嗎？')) {
+          await LedgerApp.db.deleteCategory(id);
+          appState = await LedgerApp.db.getAll();
+          renderApp();
+          showToast('已刪除自訂分類', 'success');
+        }
+      } else if (action === 'export-json') {
+        const stamp = u.todayISO().replace(/-/g, '');
+        const json = LedgerApp.backup.buildJsonBackup(appState);
+        LedgerApp.backup.downloadFile(`my-ledger-backup-${stamp}.json`, json, 'application/json;charset=utf-8');
+        showToast('已匯出 JSON 完整備份檔', 'success');
+      } else if (action === 'trigger-import-json') {
+        document.getElementById('import-json-input').click();
+      } else if (action === 'export-csv') {
+        const stamp = u.todayISO().replace(/-/g, '');
+        const csv = LedgerApp.backup.buildCsvExport(appState.transactions, appState.accounts, appState.categories);
+        LedgerApp.backup.downloadFile(`my-ledger-transactions-${stamp}.csv`, csv, 'text/csv;charset=utf-8');
+        showToast('已匯出 Excel 相容 CSV 報表', 'success');
+      } else if (action === 'trigger-import-csv') {
+        document.getElementById('import-csv-input').click();
+      } else if (action === 'sync-now') {
+        await handleSyncNow(false);
+      } else if (action === 'open-cloud-unlock') {
+        openCloudUnlockModal();
+      } else if (action === 'submit-cloud-unlock') {
+        await handleCloudUnlockSubmit();
+      } else if (action === 'copy-bookmark-url') {
+        const url = LedgerApp.db.buildBookmarkUrl();
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(url);
+            showToast('已複製專屬免重輸密碼網址！加入書籤或手機主畫面即可自動登入同步。', 'success');
+          } else {
+            global.prompt('請複製以下專屬網址加入書籤或手機主畫面：', url);
+          }
+        } catch (_) {
+          global.prompt('請複製以下專屬網址加入書籤或手機主畫面：', url);
+        }
+      } else if (action === 'logout-cloud') {
+        if (global.confirm('確定要清除此裝置記住的雲端密碼嗎？（雲端帳本資料不會被刪除）')) {
+          LedgerApp.db.clearPasscode();
+          if (global.location && global.location.hash && global.location.hash.includes('pass=')) {
+            history.replaceState(null, '', global.location.pathname + global.location.search);
+          }
+          await LedgerApp.db.syncNow();
+          renderApp();
+          showToast('已登出此裝置的雲端同步', 'success');
+        }
+      } else if (action === 'reset-all-data') {
+        if (global.confirm('確定要清空所有交易與預算，並重設為 7 個初始帳戶嗎？建議先匯出 JSON 備份！')) {
+          appState = await LedgerApp.db.resetToDefaults();
+          renderApp();
+          showToast('已重設為初始帳本', 'success');
+        }
       }
     });
-  }
 
-  function bindRateEvents() {
-    $('#btn-refresh-rate').addEventListener('click', () => {
-      state.rateSource = 'fallback';
-      fetchLiveRates(true);
+    // Input & change listeners (filters & modal live bindings)
+    document.addEventListener('input', (event) => {
+      const el = event.target;
+      if (el.id === 'tx-amount-input' && txDraft) {
+        txDraft.amountRaw = el.value;
+        const acc = getAccountById(txDraft.accountId);
+        const cur = acc ? acc.currency : 'VND';
+        const val = u.evaluateAmountExpression(txDraft.amountRaw);
+        const preview = document.getElementById('tx-amount-preview');
+        if (preview) {
+          preview.textContent = txDraft.amountRaw && Number.isFinite(val) && val > 0
+            ? `= ${u.formatCurrency(u.roundCurrencyAmount(val, cur), cur)}`
+            : (txDraft.amountRaw ? '格式不完整...' : '');
+        }
+      } else if (el.id === 'tx-note-input' && txDraft) {
+        txDraft.note = el.value;
+      } else if (el.id === 'tx-date-input' && txDraft) {
+        txDraft.date = el.value;
+      } else if (el.hasAttribute('data-filter')) {
+        const key = el.getAttribute('data-filter');
+        uiState.filters[key] = el.value;
+        if (key === 'search') {
+          const caret = el.selectionStart;
+          renderApp();
+          const newInput = document.querySelector('[data-filter="search"]');
+          if (newInput) {
+            newInput.focus();
+            try { newInput.setSelectionRange(caret, caret); } catch (_) {}
+          }
+        } else {
+          renderApp();
+        }
+      }
     });
-    $('#btn-toggle-custom-rate').addEventListener('click', () => {
-      $('#custom-rate-panel').hidden = !$('#custom-rate-panel').hidden;
-    });
-    $('#btn-reset-rates').addEventListener('click', () => {
-      state.rates = Object.assign({}, DATA.fallbackRatesPerUsd);
-      state.rateSource = 'fallback';
-      saveRates();
-      renderRateSection();
-      fetchLiveRates(true);
-    });
-  }
 
-  // =========================================================================
-  // 6. 房價／租金投報（ROI）試算器
-  // =========================================================================
-  function renderRoiProjectPresets() {
-    const container = $('#roi-project-presets');
-    container.innerHTML = DATA.projects.map((p) =>
-      `<button type="button" class="chip" data-roi-pid="${p.id}">🏢 ${Ltext(p.name)}</button>`
-    ).join('');
-    container.querySelectorAll('.chip').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const p = DATA.projects.find((item) => item.id === btn.dataset.roiPid);
-        if (p) applyProjectToRoi(p);
+    document.addEventListener('change', (event) => {
+      const el = event.target;
+      if (el.name === 'acc-color') {
+        document.querySelectorAll('#account-form input[name="acc-color"]').forEach((radio) => {
+          const pill = radio.nextElementSibling;
+          if (pill) pill.style.borderColor = radio.checked ? 'var(--text)' : 'var(--border)';
+        });
+      }
+    });
+
+    // Keyboard shortcuts
+    document.addEventListener('keydown', (event) => {
+      if (event.key === 'Escape') {
+        const root = document.getElementById('modal-root');
+        if (root && !root.classList.contains('hidden')) {
+          closeModal();
+        }
+      } else if (event.key === 'Enter' && txDraft && event.target && event.target.id === 'tx-amount-input') {
+        event.preventDefault();
+        handleSaveTransaction(false);
+      } else if (event.key === 'Enter' && event.target && event.target.id === 'cloud-pass-input') {
+        event.preventDefault();
+        handleCloudUnlockSubmit();
+      }
+    });
+
+    // File Import handlers
+    const jsonInput = document.getElementById('import-json-input');
+    if (jsonInput) {
+      jsonInput.addEventListener('change', async (event) => {
+        const file = event.target.files && event.target.files[0];
+        event.target.value = '';
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = LedgerApp.backup.parseJsonBackup(text);
+          openJsonImportPreview(parsed);
+        } catch (err) {
+          showToast(err.message || '讀取 JSON 備份失敗', 'danger');
+        }
       });
-    });
-  }
-
-  function applyProjectToRoi(p) {
-    const area = p.defaultCalcAreaSqm || 70;
-    const estPriceBillion = Number(((p.unitPriceVnd * area) / 1e8).toFixed(1));
-    const estRentMillion = Math.round((p.defaultCalcRentVnd || 28000000) / 1e6);
-
-    $('#roi-price').value = estPriceBillion;
-    $('#roi-price-range').value = Math.min(200, Math.max(15, estPriceBillion));
-    $('#roi-area').value = area;
-    $('#roi-rent').value = estRentMillion;
-    calculateRoi();
-    showToast(`${Ltext(p.name)}`);
-  }
-
-  function calculateRoi() {
-    const priceBillion = parseFloat($('#roi-price').value) || 0; // 億越盾
-    const totalVnd = priceBillion * 1e8;
-    const areaSqm = parseFloat($('#roi-area').value) || 1;
-    const monthlyRentMillion = parseFloat($('#roi-rent').value) || 0;
-    const monthlyRentVnd = monthlyRentMillion * 1e6;
-    const downPct = Math.min(100, Math.max(0, parseFloat($('#roi-down').value) || 0));
-    const expensePct = Math.min(90, Math.max(0, parseFloat($('#roi-expense').value) || 0));
-    const loanRate = Math.max(0, parseFloat($('#roi-rate').value) || 0);
-    const loanYears = Math.max(1, parseFloat($('#roi-years').value) || 20);
-
-    // 匯率換算參考
-    const totalUsd = totalVnd / state.rates.VND;
-    const totalTwdWan = (totalUsd * state.rates.TWD) / 10000;
-    const totalCnyWan = (totalUsd * state.rates.CNY) / 10000;
-    const wanChar = state.lang === 'cn' ? '万' : '萬';
-    const pingChar = state.lang === 'en' ? 'ping' : '坪';
-    const moChar = state.lang === 'en' ? 'mo' : '月';
-    $('#roi-price-fx').textContent = state.lang === 'en'
-      ? `≈ US$ ${Math.round(totalUsd).toLocaleString()} | NT$ ${(totalTwdWan / 100).toFixed(2)}M | ¥ ${(totalCnyWan / 100).toFixed(2)}M`
-      : `≈ NT$ ${Math.round(totalTwdWan).toLocaleString()} ${wanChar} ｜ ¥ ${Math.round(totalCnyWan).toLocaleString()} ${wanChar} ｜ US$ ${Math.round(totalUsd).toLocaleString()}`;
-
-    const annualGrossVnd = monthlyRentVnd * 12;
-    const annualNetVnd = annualGrossVnd * (1 - expensePct / 100);
-
-    const grossYield = totalVnd > 0 ? (annualGrossVnd / totalVnd) * 100 : 0;
-    const netYield = totalVnd > 0 ? (annualNetVnd / totalVnd) * 100 : 0;
-    const payback = annualNetVnd > 0 ? totalVnd / annualNetVnd : 0;
-
-    // 單價（每平米 & 每坪，1 坪 = 3.305785 ㎡）
-    const pricePerSqmVnd = totalVnd / areaSqm;
-    const pricePerPingTwdWan = ((pricePerSqmVnd * 3.305785) / state.rates.VND) * state.rates.TWD / 10000;
-
-    // 自備款與貸款月付金
-    const downVnd = totalVnd * (downPct / 100);
-    const loanVnd = Math.max(0, totalVnd - downVnd);
-    let monthlyMortgageVnd = 0;
-    if (loanVnd > 0 && loanRate > 0) {
-      const r = loanRate / 100 / 12;
-      const n = loanYears * 12;
-      monthlyMortgageVnd = (loanVnd * r * Math.pow(1 + r, n)) / (Math.pow(1 + r, n) - 1);
-    } else if (loanVnd > 0 && loanRate === 0) {
-      monthlyMortgageVnd = loanVnd / (loanYears * 12);
     }
 
-    const monthlyNetCashflowVnd = (annualNetVnd / 12) - monthlyMortgageVnd;
-
-    // 更新畫面
-    $('#res-gross-yield').textContent = `${grossYield.toFixed(2)}%`;
-    $('#res-net-yield').textContent = `${netYield.toFixed(2)}%`;
-
-    const annualNetTwdWan = ((annualNetVnd / state.rates.VND) * state.rates.TWD) / 10000;
-    const annualNetUsd = annualNetVnd / state.rates.VND;
-    $('#res-annual-net').textContent = state.lang === 'en'
-      ? `${(annualNetVnd / 1e9).toFixed(2)}B VND (≈ $${Math.round(annualNetUsd).toLocaleString()})`
-      : `${(annualNetVnd / 1e8).toFixed(2)} ${t('roi.billionVnd')}（≈ NT$${annualNetTwdWan.toFixed(1)}${wanChar} / $${Math.round(annualNetUsd).toLocaleString()}）`;
-    $('#res-payback').textContent = payback > 0 ? `${payback.toFixed(1)} ${t('roi.yearsUnit')}` : '-';
-    $('#res-unit-sqm').textContent = `${Math.round(pricePerSqmVnd / 1e6).toLocaleString()} ${t('roi.millionVnd')} / ㎡`;
-    $('#res-unit-ping').textContent = state.lang === 'en'
-      ? `≈ NT$ ${Math.round(pricePerPingTwdWan * 10000).toLocaleString()} / ${pingChar}`
-      : `≈ NT$ ${pricePerPingTwdWan.toFixed(1)} ${t('roi.wanTwd')} / ${pingChar}`;
-
-    const downTwdWan = ((downVnd / state.rates.VND) * state.rates.TWD) / 10000;
-    const downUsd = downVnd / state.rates.VND;
-    $('#res-down-amt').textContent = state.lang === 'en'
-      ? `${(downVnd / 1e9).toFixed(2)}B VND (≈ $${Math.round(downUsd).toLocaleString()})`
-      : `${(downVnd / 1e8).toFixed(2)} ${t('roi.billionVnd')}（≈ NT$${Math.round(downTwdWan).toLocaleString()}${wanChar}）`;
-
-    $('#res-mortgage').textContent = loanVnd <= 0
-      ? t('roi.noLoan')
-      : `${(monthlyMortgageVnd / 1e6).toFixed(1)} ${t('roi.millionVnd')} / ${moChar}`;
-
-    const cfTwd = ((monthlyNetCashflowVnd / state.rates.VND) * state.rates.TWD);
-    const cfUsd = monthlyNetCashflowVnd / state.rates.VND;
-    const cfSign = monthlyNetCashflowVnd >= 0 ? '+' : '';
-    $('#res-cashflow').textContent = state.lang === 'en'
-      ? `${cfSign}${(monthlyNetCashflowVnd / 1e6).toFixed(1)}M VND (≈ ${cfSign}$${Math.round(cfUsd).toLocaleString()})`
-      : `${cfSign}${(monthlyNetCashflowVnd / 1e6).toFixed(1)} ${t('roi.millionVnd')}（≈ NT$${cfSign}${Math.round(cfTwd).toLocaleString()}）`;
-  }
-
-  function bindRoiEvents() {
-    const priceInput = $('#roi-price');
-    const priceRange = $('#roi-price-range');
-
-    priceInput.addEventListener('input', () => {
-      priceRange.value = Math.min(200, Math.max(15, parseFloat(priceInput.value) || 15));
-      calculateRoi();
-    });
-    priceRange.addEventListener('input', () => {
-      priceInput.value = priceRange.value;
-      calculateRoi();
-    });
-
-    ['#roi-area', '#roi-rent', '#roi-down', '#roi-expense', '#roi-rate', '#roi-years'].forEach((id) => {
-      $(id).addEventListener('input', calculateRoi);
-    });
-  }
-
-  // =========================================================================
-  // 7. 買房須知／稅費與法規指南
-  // =========================================================================
-  function renderGuideSection() {
-    // 最新建案動態
-    $('#updates-list').innerHTML = DATA.updates.map((u) => `
-      <article class="update-card">
-        <div class="update-meta">
-          <span class="badge badge-presale">${Ltext(u.badge)}</span>
-          <span style="font-size:0.78rem;color:var(--text-muted);">${u.date}</span>
-        </div>
-        <h4>${Ltext(u.title)}</h4>
-        <p>${Ltext(u.desc)}</p>
-        ${u.projectId ? `<button type="button" class="btn-outline-sm" data-goto-project="${u.projectId}">🗺️ ${t('guide.viewProject')}</button>` : ''}
-      </article>
-    `).join('');
-
-    $$('[data-goto-project]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const pid = btn.dataset.gotoProject;
-        window._gsSwitchTab('map');
-        setTimeout(() => {
-          focusProjectOnMap(pid);
-          openProjectModal(pid);
-        }, 120);
+    const csvInput = document.getElementById('import-csv-input');
+    if (csvInput) {
+      csvInput.addEventListener('change', async (event) => {
+        const file = event.target.files && event.target.files[0];
+        event.target.value = '';
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const res = LedgerApp.backup.parseCsvImport(text, appState.accounts, appState.categories);
+          if (!res.transactions.length) {
+            showToast(res.errors[0] || 'CSV 中沒有可匯入的有效交易', 'danger');
+            return;
+          }
+          appState = await LedgerApp.db.mergeData({ transactions: res.transactions });
+          renderApp();
+          const skipNote = res.skippedCount ? `（略過 ${res.skippedCount} 列）` : '';
+          showToast(`已成功匯入 ${res.transactions.length} 筆 CSV 紀錄${skipNote}`, 'success');
+        } catch (err) {
+          showToast(err.message || '匯入 CSV 失敗', 'danger');
+        }
       });
-    });
-
-    // 外國人買房核心攻略手風琴
-    const items = t('guide.items') || [];
-    $('#guide-accordion').innerHTML = items.map((item, idx) => `
-      <details class="accordion-item" ${idx === 0 ? 'open' : ''}>
-        <summary><span>${item.icon} ${item.title}</span></summary>
-        <div class="accordion-body">
-          <ul>
-            ${item.bullets.map((b) => `<li>${b}</li>`).join('')}
-          </ul>
-        </div>
-      </details>
-    `).join('');
+    }
   }
 
-  // =========================================================================
-  // 8. 聯絡我們與 PWA 手機桌面設定
-  // =========================================================================
-  function renderContactDynamic() {
-    const off = DATA.brand.office;
-    $('#contact-office-addr').textContent = Ltext(off.address);
-    $('#contact-office-nav').href = off.mapsUrl;
-    $('#contact-office-grab').href = buildGrabUrl(off.lat, off.lng, 'Citilight Tower - Giang Son Property');
-
-    const iosSteps = t('contact.iosSteps') || [];
-    const androidSteps = t('contact.androidSteps') || [];
-    $('#ios-steps').innerHTML = iosSteps.map((s) => `<li>${s}</li>`).join('');
-    $('#android-steps').innerHTML = androidSteps.map((s) => `<li>${s}</li>`).join('');
+  function registerServiceWorker() {
+    if ('serviceWorker' in navigator && (location.protocol === 'http:' || location.protocol === 'https:')) {
+      navigator.serviceWorker.register('./sw.js').catch((err) => {
+        console.warn('Service Worker registration skipped:', err);
+      });
+    }
   }
 
-  function bindContactEvents() {
-    $('#btn-copy-line').addEventListener('click', () => {
-      copyText(DATA.brand.lineId, t('contact.copiedLineId'));
-    });
+  async function bootstrap() {
+    if (LedgerApp.db.onStatusChange) {
+      LedgerApp.db.onStatusChange((info) => {
+        updateStorageBadge(info);
+        if (info && info.lastSaveError && info.mode === 'disk-file') {
+          showToast('⚠️ 無法寫入硬碟（本機伺服器已關閉），請重新開啟「啟動記帳軟體.bat」或先匯出 JSON 備份！', 'danger');
+        }
+      });
+    }
+    appState = await LedgerApp.db.init();
+    applyTheme((appState.settings && appState.settings.theme) || 'light');
+    bindGlobalEvents();
+    renderApp();
+    registerServiceWorker();
 
-    $('#btn-copy-share').addEventListener('click', () => {
-      const base = window.location.origin + window.location.pathname;
-      const shareUrl = `${base}?openExternalBrowser=1`;
-      copyText(shareUrl, t('contact.copiedShare'));
-    });
-  }
-
-  function initPwaInstall() {
-    // 註冊 Service Worker（僅在 http/https 環境，如 GitHub Pages）
-    if ('serviceWorker' in navigator && /^https?:/.test(window.location.protocol)) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    const info = LedgerApp.db.getStorageInfo();
+    if (info.authRequired) {
+      openCloudUnlockModal();
     }
 
-    window.addEventListener('beforeinstallprompt', (e) => {
-      e.preventDefault();
-      state.deferredPrompt = e;
-      $('#btn-pwa-install').hidden = false;
+    // Auto-sync silently when switching back to the tab or regaining internet
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        const st = LedgerApp.db.getStorageInfo();
+        if (st.mode === 'cloud-kv' && !st.authRequired) {
+          handleSyncNow(true);
+        }
+      }
     });
 
-    $('#btn-pwa-install').addEventListener('click', async () => {
-      if (!state.deferredPrompt) return;
-      state.deferredPrompt.prompt();
-      await state.deferredPrompt.userChoice;
-      state.deferredPrompt = null;
-      $('#btn-pwa-install').hidden = true;
+    global.addEventListener('online', () => {
+      const st = LedgerApp.db.getStorageInfo();
+      if (st.mode === 'cloud-kv' && !st.authRequired) {
+        handleSyncNow(true);
+      }
     });
   }
 
-  // 啟動
   if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
+    document.addEventListener('DOMContentLoaded', bootstrap);
   } else {
-    init();
+    bootstrap();
   }
-})();
+})(window);
