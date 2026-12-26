@@ -1,4 +1,4 @@
-const CACHE_NAME = 'my-ledger-v3';
+const CACHE_NAME = 'my-ledger-v4';
 const ASSETS = [
   './',
   './index.html',
@@ -11,6 +11,9 @@ const ASSETS = [
   './js/charts.js',
   './js/views.js',
   './js/app.js',
+  './icons/icon-180.png',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
   './icons/icon.svg',
   './icons/icon-maskable.svg'
 ];
