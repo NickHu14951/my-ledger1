@@ -92,7 +92,34 @@
     const storageInfo = LedgerApp.db.getStorageInfo ? LedgerApp.db.getStorageInfo() : { mode: LedgerApp.db.getStorageMode() };
 
     let storageBannerHtml = '';
-    if (storageInfo.lastSaveError) {
+    if (storageInfo.kvNotBound) {
+      storageBannerHtml = `
+        <div class="alert-banner warning">
+          <div>
+            ⚠️ <strong>Cloudflare 尚未綁定免費雲端資料庫</strong>：請到 Cloudflare Pages → Settings → Bindings 新增一個 KV Namespace（變數名稱填 <code>LEDGER_KV</code>）並重新部署即可啟用同步。
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sync-now">重新檢查</button>
+        </div>
+      `;
+    } else if (storageInfo.authRequired) {
+      storageBannerHtml = `
+        <div class="alert-banner warning">
+          <div>
+            🔒 <strong>需要輸入專屬同步密碼</strong>：解鎖後即可自動同步您手機與電腦上的所有雲端帳本資料。
+          </div>
+          <button type="button" class="btn btn-primary btn-sm" data-action="open-cloud-unlock">立即解鎖同步</button>
+        </div>
+      `;
+    } else if (storageInfo.pendingSync) {
+      storageBannerHtml = `
+        <div class="alert-banner warning">
+          <div>
+            ☁️ <strong>有離線暫存紀錄等待同步</strong>：目前變更已安全存於本機，恢復連線後按一下即可上傳雲端。
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="sync-now">立即同步</button>
+        </div>
+      `;
+    } else if (storageInfo.lastSaveError && storageInfo.mode === 'disk-file') {
       storageBannerHtml = `
         <div class="alert-banner exceeded">
           <div>
@@ -105,7 +132,7 @@
       storageBannerHtml = `
         <div class="alert-banner warning">
           <div>
-            ⚠️ <strong>目前以本機檔案 (file://) 開啟</strong>：部分瀏覽器關閉視窗後會清除暫存資料！建議改為雙擊資料夾內的 <strong>「啟動記帳軟體.bat」</strong> 開啟，系統會自動永久存檔到硬碟 <code>data\\ledger-data.json</code>。
+            ⚠️ <strong>目前以本機檔案 (file://) 開啟</strong>：部分瀏覽器關閉視窗後會清除暫存資料！建議改為雙擊資料夾內的 <strong>「啟動記帳軟體.bat」</strong> 開啟，或使用 Cloudflare 雲端網址。
           </div>
           <button type="button" class="btn btn-secondary btn-sm" data-action="export-json">匯出備份</button>
         </div>
@@ -539,11 +566,15 @@
     `;
 
     const storageInfo = LedgerApp.db.getStorageInfo ? LedgerApp.db.getStorageInfo() : { mode: LedgerApp.db.getStorageMode() };
-    const storageModeText = storageInfo.mode === 'disk-file'
-      ? `硬碟實體檔案自動永久存檔（${storageInfo.serverFilePath || 'data\\ledger-data.json'}）`
-      : (storageInfo.mode === 'file-local'
-        ? '本機檔案暫存（建議改用「啟動記帳軟體.bat」開啟以啟用硬碟自動存檔）'
-        : (storageInfo.mode === 'indexeddb' ? 'IndexedDB + LocalStorage 雙重離線儲存' : 'LocalStorage 本機儲存'));
+    const storageModeText = storageInfo.mode === 'cloud-kv'
+      ? `☁️ Cloudflare KV 免費雲端即時同步（${storageInfo.serverProtected ? '已啟用密碼鎖保護' : '未設密碼鎖'}）`
+      : (storageInfo.mode === 'cloud-kv-unconfigured'
+        ? '⚠️ Cloudflare 尚未綁定 LEDGER_KV 資料庫'
+        : (storageInfo.mode === 'disk-file'
+          ? `硬碟實體檔案自動永久存檔（${storageInfo.serverFilePath || 'data\\ledger-data.json'}）`
+          : (storageInfo.mode === 'file-local'
+            ? '本機檔案暫存（建議改用 Cloudflare 雲端網址或「啟動記帳軟體.bat」）'
+            : (storageInfo.mode === 'indexeddb' ? 'IndexedDB + LocalStorage 雙重離線儲存' : 'LocalStorage 本機儲存'))));
 
     return `
       <div class="settings-grid">
@@ -572,10 +603,31 @@
             </div>
             <div style="font-size:13px; color:var(--text-muted); margin-bottom:14px;">
               目前儲存模式：<strong>${u.escapeHtml(storageModeText)}</strong><br>
-              ${storageInfo.lastSavedAt ? `最近存檔時間：<strong class="num">${u.escapeHtml(new Date(storageInfo.lastSavedAt).toLocaleString('zh-TW'))}</strong><br>` : ''}
-              建議定期匯出 JSON 備份，或在手機與電腦間傳送備份檔同步。
+              ${storageInfo.lastSavedAt ? `最近同步／存檔時間：<strong class="num">${u.escapeHtml(new Date(storageInfo.lastSavedAt).toLocaleString('zh-TW'))}</strong><br>` : ''}
+              建議偶爾也可匯出 JSON 檔案作為額外個人備份。
             </div>
             <div class="settings-list">
+              ${(storageInfo.mode === 'cloud-kv' || storageInfo.mode === 'cloud-kv-unconfigured') ? `
+                <div class="settings-row" style="flex-wrap:wrap;">
+                  <div>
+                    <div style="font-weight:700; font-size:14px;">☁️ Cloudflare 雲端同步控制</div>
+                    <div style="font-size:12px; color:var(--text-muted);">
+                      ${storageInfo.authRequired ? '目前鎖定中，請輸入專屬同步密碼解鎖' : '手機與電腦自動即時同步，切換分頁時也會自動拉取最新資料'}
+                    </div>
+                  </div>
+                  <div style="display:flex; flex-wrap:wrap; gap:6px;">
+                    ${storageInfo.authRequired ? `
+                      <button type="button" class="btn btn-primary btn-sm" data-action="open-cloud-unlock">輸入密碼解鎖</button>
+                    ` : `
+                      <button type="button" class="btn btn-primary btn-sm" data-action="sync-now">🔄 立即同步</button>
+                      ${storageInfo.serverProtected && storageInfo.hasPasscode ? `
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="copy-bookmark-url">複製免重輸密碼網址</button>
+                        <button type="button" class="btn btn-danger-outline btn-sm" data-action="logout-cloud">登出此裝置</button>
+                      ` : ''}
+                    `}
+                  </div>
+                </div>
+              ` : ''}
               <div class="settings-row">
                 <div>
                   <div style="font-weight:700; font-size:14px;">JSON 完整備份</div>

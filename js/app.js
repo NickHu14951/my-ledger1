@@ -97,27 +97,126 @@
 
   function updateStorageBadge(info) {
     const badge = document.getElementById('storage-badge');
-    if (!badge) return;
+    const sidebarSyncBtn = document.getElementById('sidebar-sync-btn');
+    const topbarSyncBtn = document.getElementById('topbar-sync-btn');
     const st = info || (LedgerApp.db.getStorageInfo ? LedgerApp.db.getStorageInfo() : { mode: LedgerApp.db.getStorageMode() });
-    if (st.lastSaveError) {
+
+    const showSyncBtn = st.mode === 'cloud-kv' && !st.authRequired;
+    if (sidebarSyncBtn) sidebarSyncBtn.classList.toggle('hidden', !showSyncBtn);
+    if (topbarSyncBtn) topbarSyncBtn.classList.toggle('hidden', !showSyncBtn);
+
+    if (!badge) return;
+    badge.style.color = '';
+
+    if (st.kvNotBound) {
+      badge.textContent = '⚠️ 尚未綁定 Cloudflare KV';
+      badge.style.color = 'var(--warning)';
+      return;
+    }
+    if (st.authRequired) {
+      badge.textContent = '🔒 雲端同步待解鎖';
+      badge.style.color = 'var(--warning)';
+      return;
+    }
+    if (st.pendingSync) {
+      badge.textContent = '☁️ 離線暫存（待同步）';
+      badge.style.color = 'var(--warning)';
+      return;
+    }
+    if (st.lastSaveError && st.mode === 'disk-file') {
       badge.textContent = '⚠️ 硬碟存檔連線中斷';
       badge.style.color = 'var(--danger)';
       return;
     }
-    badge.style.color = '';
-    if (st.mode === 'disk-file') {
-      const timeStr = st.lastSavedAt
-        ? new Date(st.lastSavedAt).toLocaleTimeString('zh-TW', { hour12: false })
-        : '';
+
+    const timeStr = st.lastSavedAt
+      ? new Date(st.lastSavedAt).toLocaleTimeString('zh-TW', { hour12: false })
+      : '';
+
+    if (st.mode === 'cloud-kv') {
+      badge.textContent = timeStr ? `☁️ 雲端已同步 (${timeStr})` : '☁️ Cloudflare 雲端同步中';
+      badge.style.color = 'var(--income)';
+    } else if (st.mode === 'disk-file') {
       badge.textContent = timeStr ? `💾 已存檔至硬碟 (${timeStr})` : '💾 硬碟自動存檔已啟用';
       badge.style.color = 'var(--income)';
     } else if (st.mode === 'file-local') {
-      badge.textContent = '⚠️ 檔案模式（建議改用 bat 啟動）';
+      badge.textContent = '⚠️ 檔案模式（建議改用雲端或 bat）';
       badge.style.color = 'var(--warning)';
     } else {
       badge.textContent = st.mode === 'indexeddb'
         ? 'IndexedDB 雙重離線儲存中'
         : 'LocalStorage 本機儲存';
+    }
+  }
+
+  function openCloudUnlockModal(errorMessage) {
+    const u = LedgerApp.utils;
+    openModal(`
+      <div class="modal-panel">
+        <div class="modal-header">
+          <h3 class="modal-title">🔒 雲端同步解鎖</h3>
+          <button type="button" class="icon-btn" data-action="close-modal" aria-label="關閉">✕</button>
+        </div>
+        <form id="cloud-unlock-form" class="modal-body">
+          <div style="font-size:13.5px; color:var(--text-muted); line-height:1.6;">
+            請輸入您在 Cloudflare 設定的專屬同步密碼（<code>LEDGER_PASSCODE</code>），驗證後即自動同步手機與電腦的記帳資料。
+          </div>
+          ${errorMessage ? `<div class="alert-banner exceeded" style="padding:10px 12px; font-size:13px;">❌ ${u.escapeHtml(errorMessage)}</div>` : ''}
+          <div class="form-field">
+            <label class="form-label" for="cloud-pass-input">專屬同步密碼</label>
+            <input type="password" id="cloud-pass-input" class="text-input" placeholder="輸入您的同步密碼..." autocomplete="current-password" required>
+          </div>
+          <label style="display:flex; align-items:center; gap:8px; font-size:13px; color:var(--text-muted); cursor:pointer;">
+            <input type="checkbox" id="cloud-remember-checkbox" checked>
+            <span>在此裝置記住密碼（下次打開免重輸）</span>
+          </label>
+        </form>
+        <div class="modal-footer">
+          <button type="button" class="btn btn-secondary" data-action="close-modal">稍後再說</button>
+          <button type="button" class="btn btn-primary" data-action="submit-cloud-unlock">解鎖並同步</button>
+        </div>
+      </div>
+    `);
+    setTimeout(() => {
+      const inp = document.getElementById('cloud-pass-input');
+      if (inp) inp.focus();
+    }, 30);
+  }
+
+  async function handleCloudUnlockSubmit() {
+    const inp = document.getElementById('cloud-pass-input');
+    const rem = document.getElementById('cloud-remember-checkbox');
+    if (!inp) return;
+    const pass = inp.value.trim();
+    if (!pass) {
+      openCloudUnlockModal('請輸入同步密碼');
+      return;
+    }
+
+    const res = await LedgerApp.db.unlockWithPasscode(pass, rem ? rem.checked : true);
+    if (res.ok) {
+      appState = res.data;
+      applyTheme((appState.settings && appState.settings.theme) || 'light');
+      closeModal();
+      renderApp();
+      showToast('☁️ 雲端同步解鎖成功，已載入最新帳本！', 'success');
+    } else {
+      openCloudUnlockModal('密碼不正確，請再試一次。');
+    }
+  }
+
+  async function handleSyncNow(silent) {
+    const res = await LedgerApp.db.syncNow();
+    if (res.info && res.info.authRequired) {
+      if (!silent) openCloudUnlockModal();
+      return;
+    }
+    if (res.ok && res.data) {
+      appState = res.data;
+      renderApp();
+      if (!silent) showToast('☁️ 已與雲端完成同步！', 'success');
+    } else if (!silent) {
+      showToast('目前無法連線至雲端，請確認網路狀態。', 'warning');
     }
   }
 
@@ -935,6 +1034,34 @@
         showToast('已匯出 Excel 相容 CSV 報表', 'success');
       } else if (action === 'trigger-import-csv') {
         document.getElementById('import-csv-input').click();
+      } else if (action === 'sync-now') {
+        await handleSyncNow(false);
+      } else if (action === 'open-cloud-unlock') {
+        openCloudUnlockModal();
+      } else if (action === 'submit-cloud-unlock') {
+        await handleCloudUnlockSubmit();
+      } else if (action === 'copy-bookmark-url') {
+        const url = LedgerApp.db.buildBookmarkUrl();
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            await navigator.clipboard.writeText(url);
+            showToast('已複製專屬免重輸密碼網址！加入書籤或手機主畫面即可自動登入同步。', 'success');
+          } else {
+            global.prompt('請複製以下專屬網址加入書籤或手機主畫面：', url);
+          }
+        } catch (_) {
+          global.prompt('請複製以下專屬網址加入書籤或手機主畫面：', url);
+        }
+      } else if (action === 'logout-cloud') {
+        if (global.confirm('確定要清除此裝置記住的雲端密碼嗎？（雲端帳本資料不會被刪除）')) {
+          LedgerApp.db.clearPasscode();
+          if (global.location && global.location.hash && global.location.hash.includes('pass=')) {
+            history.replaceState(null, '', global.location.pathname + global.location.search);
+          }
+          await LedgerApp.db.syncNow();
+          renderApp();
+          showToast('已登出此裝置的雲端同步', 'success');
+        }
       } else if (action === 'reset-all-data') {
         if (global.confirm('確定要清空所有交易與預算，並重設為 7 個初始帳戶嗎？建議先匯出 JSON 備份！')) {
           appState = await LedgerApp.db.resetToDefaults();
@@ -999,6 +1126,9 @@
       } else if (event.key === 'Enter' && txDraft && event.target && event.target.id === 'tx-amount-input') {
         event.preventDefault();
         handleSaveTransaction(false);
+      } else if (event.key === 'Enter' && event.target && event.target.id === 'cloud-pass-input') {
+        event.preventDefault();
+        handleCloudUnlockSubmit();
       }
     });
 
@@ -1055,7 +1185,7 @@
     if (LedgerApp.db.onStatusChange) {
       LedgerApp.db.onStatusChange((info) => {
         updateStorageBadge(info);
-        if (info && info.lastSaveError) {
+        if (info && info.lastSaveError && info.mode === 'disk-file') {
           showToast('⚠️ 無法寫入硬碟（本機伺服器已關閉），請重新開啟「啟動記帳軟體.bat」或先匯出 JSON 備份！', 'danger');
         }
       });
@@ -1065,6 +1195,28 @@
     bindGlobalEvents();
     renderApp();
     registerServiceWorker();
+
+    const info = LedgerApp.db.getStorageInfo();
+    if (info.authRequired) {
+      openCloudUnlockModal();
+    }
+
+    // Auto-sync silently when switching back to the tab or regaining internet
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        const st = LedgerApp.db.getStorageInfo();
+        if (st.mode === 'cloud-kv' && !st.authRequired) {
+          handleSyncNow(true);
+        }
+      }
+    });
+
+    global.addEventListener('online', () => {
+      const st = LedgerApp.db.getStorageInfo();
+      if (st.mode === 'cloud-kv' && !st.authRequired) {
+        handleSyncNow(true);
+      }
+    });
   }
 
   if (document.readyState === 'loading') {

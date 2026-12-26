@@ -1,4 +1,4 @@
-const CACHE_NAME = 'my-ledger-v2';
+const CACHE_NAME = 'my-ledger-v3';
 const ASSETS = [
   './',
   './index.html',
@@ -37,7 +37,7 @@ self.addEventListener('fetch', (event) => {
   if (req.method !== 'GET' || url.pathname.startsWith('/api/')) return;
   if (url.origin !== self.location.origin) return;
 
-  // Network-first so local updates take effect immediately, falling back to cache offline
+  // Network-first so updates take effect immediately, falling back to cache offline
   event.respondWith(
     fetch(req)
       .then((response) => {
