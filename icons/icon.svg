@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#115E59"/>
+    </linearGradient>
+    <linearGradient id="card" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E6F4F1"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <rect x="88" y="128" width="336" height="256" rx="40" fill="url(#card)"/>
+  <rect x="292" y="214" width="144" height="84" rx="24" fill="#0F766E"/>
+  <circle cx="334" cy="256" r="18" fill="#5EEAD4"/>
+  <rect x="128" y="182" width="124" height="24" rx="12" fill="#0F766E" opacity="0.22"/>
+  <rect x="128" y="228" width="92" height="20" rx="10" fill="#3B5BDB" opacity="0.3"/>
+  <rect x="128" y="286" width="140" height="40" rx="16" fill="#0F766E" opacity="0.14"/>
+  <text x="198" y="314" text-anchor="middle" font-family="system-ui, sans-serif" font-size="24" font-weight="800" fill="#0F766E">₫ · NT$</text>
+</svg>
